@@ -449,14 +449,14 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     ui.end_row();
 }
 
-fn field_w(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: f32) {
+/// One label + text field cell for multi-column grids; the caller ends the row.
+fn field_cell(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: f32) {
     ui.label(label);
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(width),
     );
-    ui.end_row();
 }
 
 fn badge(ui: &mut Ui, text: &str, color: Color32) {
@@ -2370,7 +2370,7 @@ impl Desk {
                                     ui.selectable_value(&mut draft.form.proto, p.into(), p);
                                 }
                             });
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("备注（两条规则共用，可选）", "Comment (shared, optional)"),
                                 &mut draft.form.comment,
@@ -2378,14 +2378,14 @@ impl Desk {
                                 200.,
                             );
                             ui.end_row();
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("源 IP / CIDR（客户端）", "Source IP / CIDR (client)"),
                                 &mut draft.form.src,
                                 "103.236.56.202",
                                 200.,
                             );
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("外部目的 IP（映射入口 VIP）", "External destination IP (VIP)"),
                                 &mut draft.form.vip,
@@ -2393,14 +2393,14 @@ impl Desk {
                                 200.,
                             );
                             ui.end_row();
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("外部端口", "External port"),
                                 &mut draft.form.ext_port,
                                 "51001",
                                 200.,
                             );
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("内部主机 IP", "Internal host IP"),
                                 &mut draft.form.internal_ip,
@@ -2408,14 +2408,14 @@ impl Desk {
                                 200.,
                             );
                             ui.end_row();
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("内部端口", "Internal port"),
                                 &mut draft.form.int_port,
                                 "2307",
                                 200.,
                             );
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("SNAT 源地址（回程）", "SNAT to-source (return)"),
                                 &mut draft.form.snat_to,
@@ -2423,14 +2423,14 @@ impl Desk {
                                 200.,
                             );
                             ui.end_row();
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("DNAT 入接口（可选）", "DNAT input interface (optional)"),
                                 &mut draft.form.in_iface,
                                 l.t("留空或如 eth0", "Blank or e.g. eth0"),
                                 200.,
                             );
-                            field_w(
+                            field_cell(
                                 ui,
                                 l.t("SNAT 出接口（可选）", "SNAT output interface (optional)"),
                                 &mut draft.form.out_iface,

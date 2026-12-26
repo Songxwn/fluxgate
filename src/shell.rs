@@ -1113,8 +1113,11 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        let script = "printf 'FLUXGATE:test\\n-P PREROUTING ACCEPT\\n'\necho second line";
-        shell.execute_with("/bin/sh -s", script).unwrap();
+        let long_line = "L".repeat(500);
+        let script = format!(
+            "printf 'FLUXGATE:test\\n-P PREROUTING ACCEPT\\n'\necho second line\necho {long_line}"
+        );
+        shell.execute_with("/bin/sh -s", &script).unwrap();
         assert!(shell.is_busy());
         assert!(shell.execute_with("/bin/sh -s", "echo second").is_err());
         let deadline = Instant::now() + Duration::from_secs(25);
@@ -1133,6 +1136,12 @@ mod tests {
         assert!(out.output.contains("FLUXGATE:test"), "captured: {:?}", out.output);
         assert!(out.output.contains("-P PREROUTING ACCEPT"), "captured: {:?}", out.output);
         assert!(out.output.contains("second line"), "captured: {:?}", out.output);
+        // Long rule lines must survive ConPTY wrapping intact for parsing.
+        assert!(
+            out.output.contains(&long_line),
+            "a 500-character output line was wrapped or lost: {:?}",
+            out.output
+        );
         assert!(!out.output.contains("__FLUXGATE_"), "markers leaked: {:?}", out.output);
         assert!(!shell.is_busy());
         // The shell stays usable for the next confirmed command.
