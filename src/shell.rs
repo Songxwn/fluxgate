@@ -318,6 +318,18 @@ impl Shell {
         self.resize(rows, cols);
 
         if focused {
+            // Keep Tab, arrows and Escape for the remote shell instead of egui focus navigation.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
             self.handle_input(ui);
         }
 

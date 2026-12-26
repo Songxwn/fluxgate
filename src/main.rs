@@ -159,14 +159,14 @@ fn main() -> eframe::Result {
             let prefs = Preferences::load();
             prefs.apply(ctx);
             if std::env::args().any(|a| a == "--demo") {
-                return Ok(Box::new(demo_desk()));
+                return Ok(Box::new(demo_desk(prefs)));
             }
             Ok(Box::new(Desk::new(Sessions::load(), prefs)))
         }),
     )
 }
 
-fn demo_desk() -> Desk {
+fn demo_desk(prefs: Preferences) -> Desk {
     const SAMPLE: &str = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n\
 -A PREROUTING -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.20.0.11:8443\n\
 -A PREROUTING -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.20.0.12:8080\n\
@@ -176,7 +176,7 @@ fn demo_desk() -> Desk {
 -A POSTROUTING -s 10.20.8.0/24 -o eth0 -j SNAT --to-source 203.0.113.20\n\
 -A POSTROUTING -j MASQUERADE\n";
     let (chains, rows) = rules::parse(SAMPLE).unwrap();
-    let mut desk = Desk::new(Sessions::default(), Preferences::default());
+    let mut desk = Desk::new(Sessions::default(), prefs);
     desk.conn.host = "203.0.113.10".into();
     desk.conn.user = "ops".into();
     desk.chains = chains;
