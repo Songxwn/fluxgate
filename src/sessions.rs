@@ -166,6 +166,10 @@ impl Sessions {
                         l.t("保存会话", "Save session")
                     }),
                 )
+                .on_hover_text(l.t(
+                    "只保存连接参数与私钥路径；密码、口令不会写入会话文件。",
+                    "Only connection settings and the key path are saved. Passwords and passphrases are never stored.",
+                ))
                 .clicked()
             {
                 let mut config = conn.clone();
@@ -204,10 +208,6 @@ impl Sessions {
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
-        ui.weak(l.t(
-            "密码、口令不会写入会话文件；仅保存连接参数与私钥路径。",
-            "Passwords and passphrases are never saved; only connection settings and the key path are stored.",
-        ));
         if let Some(err) = &self.error {
             ui.colored_label(
                 danger(ui),

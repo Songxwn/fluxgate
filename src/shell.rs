@@ -400,7 +400,7 @@ impl Shell {
         }
 
         // Draw a block cursor when the live screen is in view.
-        if self.scroll == 0 && !screen.hide_cursor() {
+        if self.scroll == 0 && !screen.hide_cursor() && self.state == State::Running {
             let (crow, ccol) = screen.cursor_position();
             if crow < rows {
                 let ccol = ccol.min(cols.saturating_sub(1));

@@ -359,6 +359,12 @@ fn short(text: &str, max: usize) -> String {
     out
 }
 
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let c = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
+    Color32::from_rgb(c(a.r(), b.r()), c(a.g(), b.g()), c(a.b(), b.b()))
+}
+
 fn endpoint(addr: &str, port: &str) -> String {
     let mut text = if addr.is_empty() {
         "*".to_owned()
@@ -602,10 +608,8 @@ impl Desk {
 
     fn sidebar(&mut self, ui: &mut Ui) {
         let l = self.prefs;
-        if let Some(profile) =
-            self.sessions
-                .ui(ui, l, &self.conn, self.table)
-        {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if let Some(profile) = self.sessions.ui(ui, l, &self.conn, self.table) {
             self.apply_profile(profile);
         }
         let before = (self.conn.clone(), self.table);
@@ -670,8 +674,8 @@ impl Desk {
         match self.conn.auth {
             Auth::Agent => {
                 ui.weak(l.t(
-                    "使用本机 SSH Agent、~/.ssh/config 或默认密钥，不弹出密码框。",
-                    "Uses the local SSH agent, ~/.ssh/config or default keys without prompts.",
+                    "使用 SSH Agent / ~/.ssh/config / 默认密钥。",
+                    "Uses the SSH agent, ~/.ssh/config or default keys.",
                 ));
             }
             Auth::Password => {
@@ -745,10 +749,6 @@ impl Desk {
         if primary_wide(ui, reload) {
             self.prepare_read();
         }
-        ui.weak(l.t(
-            "读取本身也通过 SSH 执行 sudo 命令，执行前会展示命令供确认。",
-            "Reading also runs a sudo command over SSH and is previewed for confirmation.",
-        ));
         ui.separator();
         ui.strong(l.t("持久化 · 全部 IPv4 表", "Persistence · all IPv4 tables"));
         if let Some(system) = self.detected {
@@ -783,7 +783,7 @@ impl Desk {
             self.prepare_save();
         }
         ui.weak(l.t(
-            "写入系统持久化文件后，重启仍生效；不会清空当前规则。",
+            "写入系统持久化文件，重启后仍生效；不清空当前规则。",
             "Writes the system persistence file so rules survive reboot; nothing is flushed.",
         ));
         ui.separator();
@@ -1149,7 +1149,7 @@ impl Desk {
                 if focus_search {
                     search.request_focus();
                 }
-                if !self.search.is_empty() && ui.small_button("✕").clicked() {
+                if !self.search.is_empty() && ui.small_button("×").clicked() {
                     self.search.clear();
                 }
                 let chain_label = if self.filter_chain.is_empty() {
@@ -1268,7 +1268,7 @@ impl Desk {
         }
 
         let query = self.search.trim().to_lowercase();
-        let tray_reserve = if self.batch.is_empty() { 0.0 } else { 154.0 };
+        let tray_reserve = if self.batch.is_empty() { 0.0 } else { 190.0 };
         let scroll_height = (ui.available_height() - tray_reserve - 8.0).max(150.0);
         let mut delete_now: Option<Rule> = None;
         let mut edit_now: Option<Rule> = None;
@@ -1333,7 +1333,12 @@ impl Desk {
                                 }
                             });
                             ui.vertical(|ui| {
-                                ui.label(format!("{} #{}", r.chain, r.number));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{} #{}", r.chain, r.number)).strong(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
                                 if deleted {
                                     ui.colored_label(danger(ui), RichText::new(l.t("待删除", "deleting")).size(11.5).strong());
                                 } else if replaced {
@@ -1404,9 +1409,10 @@ impl Desk {
         let mut apply_now = false;
         let mut clear = false;
         let mut edit_add: Option<(usize, Draft)> = None;
+        let tray_fill = mix(ui.visuals().panel_fill, warn(ui), if l.dark { 0.07 } else { 0.10 });
         egui::Frame::new()
-            .fill(with_alpha(warn(ui), 0.075))
-            .stroke(Stroke::new(1.0_f32, with_alpha(warn(ui), 0.42)))
+            .fill(tray_fill)
+            .stroke(Stroke::new(1.0_f32, with_alpha(warn(ui), 0.48)))
             .corner_radius(12)
             .inner_margin(12)
             .show(ui, |ui| {
@@ -1459,7 +1465,7 @@ impl Desk {
                 ui.add_space(2.);
                 egui::ScrollArea::vertical()
                     .id_salt("batch-list")
-                    .max_height(88.)
+                    .max_height(118.)
                     .show(ui, |ui| {
                         for (idx, change) in self.batch.changes().iter().enumerate() {
                             ui.horizontal(|ui| {
@@ -1487,12 +1493,12 @@ impl Desk {
                                     }
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("✕").on_hover_text(l.t("移除这一项", "Remove this change")).clicked() {
+                                    if ui.small_button("×").on_hover_text(l.t("移除这一项", "Remove this change")).clicked() {
                                         remove = Some(idx);
                                     }
                                     if let Change::Add(rule) = change {
                                         if ui
-                                            .small_button(l.t("载入编辑", "Edit"))
+                                            .small_button(l.t("编辑", "Edit"))
                                             .on_hover_text(l.t("把这条新增规则取回编辑器", "Take this new rule back into the editor"))
                                             .clicked()
                                         {
@@ -1759,9 +1765,17 @@ impl Desk {
                         format!("{batch_len} 项变更将作为一个受快照保护的 sudo 脚本执行；若远端当前表与读取快照不一致，整批在修改任何规则前中止。")
                     });
                     ui.add_space(4.);
+        let diff_height = (self
+            .batch
+            .changes()
+            .iter()
+            .map(|c| if matches!(c, Change::Replace { .. }) { 54.0 } else { 38.0 })
+            .sum::<f32>()
+            + 10.0)
+            .clamp(170.0, 224.0);
                     egui::ScrollArea::vertical()
                         .id_salt("confirm-diff")
-                        .max_height(132.)
+                        .max_height(diff_height)
                         .show(ui, |ui| {
                             for change in self.batch.changes() {
                                 let (kind, color) = match change {
@@ -1854,7 +1868,12 @@ impl Desk {
                         .id_salt("command-preview")
                         .max_height(preview_height)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(shown).monospace().color(rgb(0xd9e9ff)));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(shown).monospace().color(rgb(0xd9e9ff)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
                         });
                 });
             ui.add_space(6.);
