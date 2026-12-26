@@ -1,0 +1,728 @@
+//! Embedded interactive SSH shell backed by a local pseudo terminal (ConPTY on Windows).
+//! Output is parsed with a small VT100 state machine and painted directly into egui.
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, Event, FontId, Key, Modifiers, Rect, Sense, Stroke,
+    StrokeKind, Ui,
+};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::{
+    io::{Read, Write},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+
+const SCROLLBACK: usize = 4000;
+const PAD: f32 = 12.0;
+const TERM_BG: Color32 = Color32::from_rgb(0x06, 0x0d, 0x1b);
+const TERM_FG: Color32 = Color32::from_rgb(0xdc, 0xe9, 0xff);
+const TERM_DIM: Color32 = Color32::from_rgb(0x7f, 0x95, 0xb8);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    Running,
+    Exited(u32),
+    Disconnected,
+    Failed(String),
+}
+
+pub struct Shell {
+    parser: vt100::Parser,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    rx: Option<Receiver<Vec<u8>>>,
+    rows: u16,
+    cols: u16,
+    scroll: usize,
+    state: State,
+    label: String,
+    focus: bool,
+    last_io: std::time::Instant,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl Shell {
+    /// Starts the local OpenSSH client in a fresh pseudo terminal.
+    pub fn start(args: &[String], label: &str, ctx: &egui::Context) -> Result<Self, String> {
+        let rows = 30u16;
+        let cols = 100u16;
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("无法打开伪终端：{e}"))?;
+        let mut cmd = CommandBuilder::new(&ssh_program());
+        for arg in args {
+            cmd.arg(arg);
+        }
+        // The embedded terminal always prompts inside the PTY, never through the GUI askpass helper.
+        cmd.env("TERM", "xterm-256color");
+        cmd.env_remove("SSH_ASKPASS");
+        cmd.env_remove("SSH_ASKPASS_REQUIRE");
+        cmd.env_remove("FLUXGATE_ASKPASS");
+        cmd.env_remove("FLUXGATE_CHANNEL");
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("无法启动本地 OpenSSH：{e}"))?;
+        drop(pair.slave);
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("无法读取终端输出：{e}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("无法连接终端标准输入：{e}"))?;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                        repaint.request_repaint();
+                    }
+                }
+            }
+            repaint.request_repaint();
+        });
+        Ok(Self {
+            parser: vt100::Parser::new(rows, cols, SCROLLBACK),
+            master: Some(pair.master),
+            writer: Some(writer),
+            child: Some(child),
+            rx: Some(rx),
+            rows,
+            cols,
+            scroll: 0,
+            state: State::Running,
+            label: label.to_owned(),
+            focus: true,
+            last_io: std::time::Instant::now(),
+        })
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state == State::Running
+    }
+
+    /// Drains pending PTY output and notices when the local ssh process exits.
+    pub fn pump(&mut self) {
+        let mut got_output = false;
+        if let Some(rx) = &self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(chunk) => {
+                        self.parser.process(&chunk);
+                        got_output = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if got_output {
+            self.reset_scroll();
+            self.last_io = std::time::Instant::now();
+        }
+        if self.state == State::Running {
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.state = State::Exited(status.exit_code());
+                        self.writer = None;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.state = State::Failed(e.to_string());
+                        self.writer = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+        }
+        self.writer = None;
+        self.master = None;
+        if self.state == State::Running {
+            self.state = State::Disconnected;
+        }
+    }
+
+    pub fn screen_text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    pub fn bell_count(&self) -> usize {
+        self.parser.screen().audible_bell_count() + self.parser.screen().visual_bell_count()
+    }
+
+    fn reset_scroll(&mut self) {
+        if self.scroll != 0 {
+            self.scroll = 0;
+            self.parser.set_scrollback(0);
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.reset_scroll();
+        let result = match self.writer.as_mut() {
+            Some(writer) => writer.write_all(bytes).and_then(|_| writer.flush()),
+            None => return,
+        };
+        if let Err(e) = result {
+            if self.state == State::Running {
+                self.state = State::Failed(e.to_string());
+                self.writer = None;
+            }
+        }
+        self.last_io = std::time::Instant::now();
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.clamp(4, 300);
+        let cols = cols.clamp(20, 400);
+        if rows == self.rows && cols == self.cols {
+            return;
+        }
+        self.rows = rows;
+        self.cols = cols;
+        self.parser.set_size(rows, cols);
+        self.parser.set_scrollback(0);
+        self.scroll = 0;
+        if let Some(master) = &self.master {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    fn scroll_by(&mut self, rows: i32) {
+        let next = (self.scroll as i32 + rows).clamp(0, SCROLLBACK as i32) as usize;
+        self.parser.set_scrollback(next);
+        // The parser clamps to the real scrollback length; keep our offset in sync.
+        self.scroll = self.parser.screen().scrollback();
+    }
+
+    fn handle_input(&mut self, ui: &Ui) {
+        let events = ui.input(|i| i.events.clone());
+        let app_cursor = self.parser.screen().application_cursor();
+        let bracketed = self.parser.screen().bracketed_paste();
+        let mut out: Vec<u8> = Vec::new();
+        for event in events {
+            match event {
+                Event::Text(text) => {
+                    for ch in text.chars() {
+                        // Control characters arrive through dedicated key mappings below.
+                        if !ch.is_control() {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+                Event::Paste(text) => {
+                    if bracketed {
+                        out.extend_from_slice(b"\x1b[200~");
+                        out.extend_from_slice(text.as_bytes());
+                        out.extend_from_slice(b"\x1b[201~");
+                    } else {
+                        // A terminal expects CR for Enter; normalise multi-line pastes.
+                        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                        out.extend_from_slice(normalized.as_bytes());
+                    }
+                }
+                // egui-winit turns Ctrl+C into Copy, Ctrl+X into Cut and Ctrl+V into Paste.
+                Event::Copy => out.push(0x03),
+                Event::Cut => out.push(0x18),
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(seq) = key_sequence(key, modifiers, app_cursor) {
+                        out.extend_from_slice(seq.as_bytes());
+                    } else if modifiers.ctrl && !modifiers.alt {
+                        if let Some(byte) = ctrl_byte(key) {
+                            out.push(byte);
+                        }
+                    } else if modifiers.alt && !modifiers.ctrl {
+                        // Alt+key sends ESC prefix. Text input may also arrive; only handle
+                        // keys that do not produce printable text in this branch.
+                        if let Some(seq) = alt_sequence(key, app_cursor) {
+                            out.extend_from_slice(seq.as_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.send(&out);
+    }
+
+    /// Paints and drives the terminal. Must be called with enough vertical space.
+    pub fn show(&mut self, ui: &mut Ui, time: f32, motion: bool) {
+        self.pump();
+        let accent = crate::appearance::accent(ui);
+        let size = vec2(ui.available_width(), ui.available_height().max(200.0));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        if response.clicked() || self.focus {
+            response.request_focus();
+            self.focus = false;
+        }
+        let focused = response.has_focus();
+        let font = FontId::monospace(14.0);
+        let (cell_w, row_h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        let cell_w = cell_w.max(1.0);
+        let row_h = row_h.max(1.0);
+
+        // Mouse wheel scrolls through local scrollback.
+        if response.hovered() {
+            let delta = ui.input(|i| i.smooth_scroll_delta.y);
+            if delta.abs() > 0.5 {
+                self.scroll_by((delta / row_h).round() as i32);
+            }
+        }
+
+        let cols = (((rect.width() - PAD * 2.0) / cell_w).floor() as i64).clamp(20, 400) as u16;
+        let rows = (((rect.height() - PAD * 2.0) / row_h).floor() as i64).clamp(4, 300) as u16;
+        self.resize(rows, cols);
+
+        if focused {
+            self.handle_input(ui);
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 12, TERM_BG);
+        painter.rect_stroke(
+            rect,
+            12,
+            Stroke::new(
+                1.0,
+                if focused {
+                    accent.gamma_multiply(0.75)
+                } else {
+                    Color32::from_rgb(0x253956)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        // A soft top glow gives the terminal some depth.
+        crate::appearance::glow(
+            &painter,
+            pos2(rect.center().x, rect.top() + 10.0),
+            rect.width() * 0.45,
+            accent,
+            0.05,
+        );
+
+        let x0 = rect.left() + PAD;
+        let y0 = rect.top() + PAD;
+        let screen = self.parser.screen();
+        for row in 0..rows {
+            let y = y0 + row as f32 * row_h;
+            let mut run = String::new();
+            let mut run_col = 0u16;
+            let mut run_color = TERM_DIM;
+            for col in 0..cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let mut fg = vt_color(cell.fgcolor(), TERM_FG);
+                let mut bg = vt_color(cell.bgcolor(), TERM_BG);
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if cell.bold() && fg == TERM_FG {
+                    fg = Color32::from_rgb(0xff, 0xff, 0xff);
+                }
+                let colored_bg = bg != TERM_BG;
+                if !run.is_empty() && (colored_bg || fg != run_color) {
+                    paint_run(&painter, &run, run_col, y, x0, cell_w, &font, run_color);
+                    run.clear();
+                }
+                if run.is_empty() {
+                    run_col = col;
+                    run_color = fg;
+                }
+                if colored_bg {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            pos2(x0 + col as f32 * cell_w, y),
+                            vec2(cell_w, row_h),
+                        ),
+                        0,
+                        bg,
+                    );
+                }
+                let contents = cell.contents();
+                if contents.is_empty() {
+                    run.push(' ');
+                } else {
+                    run.push_str(&contents);
+                }
+            }
+            if !run.is_empty() {
+                paint_run(&painter, &run, run_col, y, x0, cell_w, &font, run_color);
+            }
+        }
+
+        // Draw a block cursor when the live screen is in view.
+        if self.scroll == 0 && !screen.hide_cursor() {
+            let (crow, ccol) = screen.cursor_position();
+            if crow < rows {
+                let ccol = ccol.min(cols.saturating_sub(1));
+                let crect = Rect::from_min_size(
+                    pos2(x0 + ccol as f32 * cell_w, y0 + crow as f32 * row_h),
+                    vec2(cell_w, row_h),
+                );
+                let blink = if motion && focused {
+                    (time * 2.2).fract() < 0.62
+                } else {
+                    true
+                };
+                if blink {
+                    let alpha = if focused { 0.55 } else { 0.25 };
+                    painter.rect_filled(crect, 1, crate::appearance::with_alpha(accent, alpha));
+                    painter.rect_stroke(
+                        crect,
+                        1,
+                        Stroke::new(1.0, accent.gamma_multiply(0.8)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+
+        // Scrollback position badge.
+        if self.scroll > 0 {
+            let label = format!("↑ 回看 {} 行 · 输入或滚轮回到底部", self.scroll);
+            let badge = Rect::from_min_size(
+                pos2(rect.right() - 248.0, rect.top() + 10.0),
+                vec2(236.0, 24.0),
+            );
+            painter.rect_filled(badge, 6, Color32::from_rgb(0x13233e));
+            painter.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(12.0),
+                Color32::from_rgb(0x9fd8ff),
+            );
+        }
+
+        if self.state != State::Running && self.scroll == 0 {
+            let badge = Rect::from_min_size(
+                pos2(rect.right() - 196.0, rect.bottom() - 32.0),
+                vec2(184.0, 24.0),
+            );
+            painter.rect_filled(badge, 6, Color32::from_rgb(0x2a1a2a));
+            let text = match &self.state {
+                State::Exited(code) => format!("会话已结束 · exit {code}"),
+                State::Disconnected => "会话已断开".to_string(),
+                State::Failed(e) => format!("终端错误 · {}", truncate(e, 22)),
+                State::Running => String::new(),
+            };
+            painter.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(12.0),
+                Color32::from_rgb(0xff, 0x9f, 0xad),
+            );
+        }
+
+        // Keep the caret alive while focused and the terminal is running.
+        if focused && self.is_running() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+}
+
+fn ssh_program() -> String {
+    // Prefer the inbox OpenSSH client so the app also works when launched from Explorer.
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let candidate = std::path::PathBuf::from(root)
+                .join("System32")
+                .join("OpenSSH")
+                .join("ssh.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "ssh".to_owned()
+}
+
+fn paint_run(
+    painter: &egui::Painter,
+    run: &str,
+    col: u16,
+    y: f32,
+    x0: f32,
+    cell_w: f32,
+    font: &FontId,
+    color: Color32,
+) {
+    if run.trim().is_empty() && color == TERM_DIM {
+        return;
+    }
+    painter.text(
+        pos2(x0 + col as f32 * cell_w, y),
+        Align2::LEFT_TOP,
+        run,
+        font.clone(),
+        color,
+    );
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn ctrl_byte(key: Key) -> Option<u8> {
+    let n = match key {
+        Key::A => 1,
+        Key::B => 2,
+        Key::C => 3,
+        Key::D => 4,
+        Key::E => 5,
+        Key::F => 6,
+        Key::G => 7,
+        Key::H => 8,
+        Key::I => 9,
+        Key::J => 10,
+        Key::K => 11,
+        Key::L => 12,
+        Key::M => 13,
+        Key::N => 14,
+        Key::O => 15,
+        Key::P => 16,
+        Key::Q => 17,
+        Key::R => 18,
+        Key::S => 19,
+        Key::T => 20,
+        Key::U => 21,
+        Key::V => 22,
+        Key::W => 23,
+        Key::X => 24,
+        Key::Y => 25,
+        Key::Z => 26,
+        _ => return None,
+    };
+    Some(n)
+}
+
+fn key_sequence(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<&'static str> {
+    let seq = match key {
+        Key::Enter => "\r",
+        Key::Backspace => "\x7f",
+        Key::Tab if modifiers.shift => "\x1b[Z",
+        Key::Tab => "\t",
+        Key::Escape => "\x1b",
+        Key::ArrowUp => {
+            if app_cursor {
+                "\x1bOA"
+            } else {
+                "\x1b[A"
+            }
+        }
+        Key::ArrowDown => {
+            if app_cursor {
+                "\x1bOB"
+            } else {
+                "\x1b[B"
+            }
+        }
+        Key::ArrowRight => {
+            if app_cursor {
+                "\x1bOC"
+            } else {
+                "\x1b[C"
+            }
+        }
+        Key::ArrowLeft => {
+            if app_cursor {
+                "\x1bOD"
+            } else {
+                "\x1b[D"
+            }
+        }
+        Key::Home => {
+            if app_cursor {
+                "\x1bOH"
+            } else {
+                "\x1b[H"
+            }
+        }
+        Key::End => {
+            if app_cursor {
+                "\x1bOF"
+            } else {
+                "\x1b[F"
+            }
+        }
+        Key::Delete => "\x1b[3~",
+        Key::Insert => "\x1b[2~",
+        Key::PageUp => "\x1b[5~",
+        Key::PageDown => "\x1b[6~",
+        Key::F1 => "\x1bOP",
+        Key::F2 => "\x1bOQ",
+        Key::F3 => "\x1bOR",
+        Key::F4 => "\x1bOS",
+        Key::F5 => "\x1b[15~",
+        Key::F6 => "\x1b[17~",
+        Key::F7 => "\x1b[18~",
+        Key::F8 => "\x1b[19~",
+        Key::F9 => "\x1b[20~",
+        Key::F10 => "\x1b[21~",
+        Key::F11 => "\x1b[23~",
+        Key::F12 => "\x1b[24~",
+        _ => return None,
+    };
+    // Modified navigation keys should not be swallowed by the plain mapping above.
+    if !matches!(key, Key::Tab | Key::Enter | Key::Backspace | Key::Escape)
+        && modifiers.ctrl
+        && !modifiers.alt
+    {
+        return None;
+    }
+    Some(seq)
+}
+
+fn alt_sequence(key: Key, _app_cursor: bool) -> Option<&'static str> {
+    match key {
+        Key::Backspace => Some("\x1b\x7f"),
+        Key::Enter => Some("\x1b\r"),
+        _ => None,
+    }
+}
+
+fn vt_color(color: vt100::Color, default: Color32) -> Color32 {
+    match color {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(index) => index_color(index),
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+        _ => default,
+    }
+}
+
+fn index_color(index: u8) -> Color32 {
+    const PALETTE: [u32; 16] = [
+        0x0b1220, 0xff6b81, 0x56e39f, 0xffd166, 0x6ea8ff, 0xc792ea, 0x5eead4, 0xdbe7f5, 0x586884,
+        0xff8fa3, 0x7cf0b4, 0xffe08a, 0x8bbcff, 0xd9b3ff, 0x84f2e0, 0xffffff,
+    ];
+    match index {
+        0..=15 => crate::appearance::rgb(PALETTE[index as usize]),
+        16..=231 => {
+            let i = index - 16;
+            let r = i / 36;
+            let g = (i % 36) / 6;
+            let b = i % 6;
+            let level = |c: u8| if c == 0 { 0 } else { 55 + c * 40 };
+            Color32::from_rgb(level(r), level(g), level(b))
+        }
+        232..=255 => {
+            let v = 8 + (index - 232) * 10;
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_and_special_keys_map_to_terminal_bytes() {
+        assert_eq!(ctrl_byte(Key::C), Some(0x03));
+        assert_eq!(ctrl_byte(Key::D), Some(0x04));
+        assert_eq!(ctrl_byte(Key::L), Some(0x0c));
+        assert_eq!(ctrl_byte(Key::Z), Some(0x1a));
+        assert_eq!(ctrl_byte(Key::ArrowUp), None);
+        let plain = Modifiers::NONE;
+        assert_eq!(key_sequence(Key::Enter, plain, false), Some("\r"));
+        assert_eq!(key_sequence(Key::Backspace, plain, false), Some("\x7f"));
+        assert_eq!(key_sequence(Key::ArrowUp, plain, false), Some("\x1b[A"));
+        assert_eq!(key_sequence(Key::ArrowUp, plain, true), Some("\x1bOA"));
+        assert_eq!(key_sequence(Key::Tab, plain, false), Some("\t"));
+        assert_eq!(
+            key_sequence(Key::Tab, Modifiers::SHIFT, false),
+            Some("\x1b[Z")
+        );
+        assert_eq!(key_sequence(Key::PageUp, plain, false), Some("\x1b[5~"));
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(key_sequence(Key::ArrowUp, ctrl, false), None);
+    }
+
+    #[test]
+    fn ansi_palette_and_24bit_colours_are_supported() {
+        assert_eq!(index_color(0), Color32::from_rgb(0x0b, 0x12, 0x20));
+        assert_eq!(index_color(15), Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(index_color(16), Color32::from_rgb(0, 0, 0));
+        assert_eq!(index_color(196), Color32::from_rgb(255, 0, 0));
+        assert_eq!(index_color(232), Color32::from_rgb(8, 8, 8));
+        assert_eq!(index_color(255), Color32::from_rgb(238, 238, 238));
+        assert_eq!(
+            vt_color(vt100::Color::Rgb(1, 2, 3), TERM_FG),
+            Color32::from_rgb(1, 2, 3)
+        );
+        assert_eq!(vt_color(vt100::Color::Default, TERM_FG), TERM_FG);
+    }
+
+    #[test]
+    fn vt100_parser_handles_typical_shell_output() {
+        let mut parser = vt100::Parser::new(24, 80, 100);
+        parser.process(b"\x1b[32mroot@edge:~#\x1b[0m iptables -t nat -S\r\n");
+        let contents = parser.screen().contents();
+        assert!(contents.contains("root@edge:~# iptables -t nat -S"));
+        parser.set_scrollback(1);
+        assert_eq!(parser.screen().scrollback(), 0, "no scrollback exists yet");
+        parser.process(b"\x1b]0;edge-nat-01\x07");
+        assert_eq!(parser.screen().title(), "edge-nat-01");
+    }
+}

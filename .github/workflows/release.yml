@@ -1,0 +1,87 @@
+name: Windows AMD64 CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TARGET: x86_64-pc-windows-msvc
+  NAME: FluxGate-windows-amd64
+
+jobs:
+  build:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and verified Chinese font
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          base=https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans
+          curl -fsSL --retry 3 "$base/SubsetOTF/SC/NotoSansSC-Regular.otf" -o NotoSansSC-Regular.otf
+          curl -fsSL --retry 3 "$base/LICENSE" -o FONT-LICENSE.txt
+          python -c "import hashlib, pathlib; assert hashlib.sha256(pathlib.Path('NotoSansSC-Regular.otf').read_bytes()).hexdigest() == 'faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9'"
+      - name: Test
+        run: cargo test --release --target "$TARGET"
+      - name: Build
+        run: cargo build --release --target "$TARGET"
+      - name: Package ZIP and installer
+        shell: bash
+        run: |
+          bin="target/$TARGET/release/fluxgate.exe"
+          test -f "$bin"
+          rm -rf package build installer/build
+          mkdir -p package build installer/build
+          cp "$bin" package/FluxGate.exe
+          cp README.md LICENSE FONT-LICENSE.txt package/
+          pwsh -NoProfile -Command 'Compress-Archive -Path package/* -DestinationPath "$env:NAME.zip"'
+          cp "$bin" build/FluxGate.exe
+          isl=https://raw.githubusercontent.com/jrsoftware/issrc/cfdf48923178df4b4f040e038b423aa555a61ffc/Files/Languages/Unofficial/ChineseSimplified.isl
+          curl -fsSL --retry 3 "$isl" -o installer/build/ChineseSimplified.isl
+          python -c "import hashlib, pathlib; assert hashlib.sha256(pathlib.Path('installer/build/ChineseSimplified.isl').read_bytes()).hexdigest() == '7d544b9bb1d142cfa11f2e5d3cc8abe2e55f8e066c5124e3772675aa236e1278'"
+          iscc_dir='/c/Program Files (x86)/Inno Setup 6'
+          if [ ! -f "$iscc_dir/ISCC.exe" ]; then
+            choco install innosetup -y --no-progress
+          fi
+          test -f "$iscc_dir/ISCC.exe" || { echo 'Inno Setup 6 (ISCC.exe) not found on the runner'; exit 1; }
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          PATH="$PATH:$iscc_dir" MSYS2_ARG_CONV_EXCL='*' ISCC.exe "/DAppVersion=$version" "/DAppFileVersion=$version.0" /Q installer/fluxgate.iss
+          test -f FluxGate-windows-amd64-setup.exe
+          ls -lh FluxGate-windows-amd64.zip FluxGate-windows-amd64-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FluxGate-windows-amd64
+          path: |
+            FluxGate-windows-amd64.zip
+            FluxGate-windows-amd64-setup.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(find . -type f | wc -l)" -eq 2
+          sha256sum FluxGate-windows-amd64.zip FluxGate-windows-amd64-setup.exe > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "FluxGate $GITHUB_REF_NAME" FluxGate-windows-amd64.zip FluxGate-windows-amd64-setup.exe SHA256SUMS.txt

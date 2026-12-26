@@ -1,0 +1,6 @@
+/target/
+/build/
+/installer/build/
+/NotoSansSC-Regular.otf
+/FONT-LICENSE.txt
+*.log
