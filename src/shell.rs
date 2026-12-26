@@ -1172,37 +1172,46 @@ mod tests {
         );
         assert!(!out.output.contains("__FLUXGATE_"), "markers leaked: {:?}", out.output);
         assert!(!shell.is_busy());
-        // The shell stays usable for the next confirmed command.
-        shell.execute_with("/bin/sh -s", "echo again").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let mut second = None;
-        let mut debug_tail = String::new();
-        while Instant::now() < deadline {
-            shell.pump();
-            if let Some(cap) = shell.capture.as_ref() {
-                debug_tail = sanitize_terminal_stream(&cap.raw);
-                if debug_tail.len() > 4000 {
-                    debug_tail = debug_tail[debug_tail.len() - 4000..].to_owned();
+        // The shell stays usable for further confirmed commands, one after another.
+        for round in 2..=5 {
+            let marker = format!("again{round}");
+            shell
+                .execute_with("/bin/sh -s", &format!("echo {marker}"))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut result = None;
+            let mut debug_tail = String::new();
+            while Instant::now() < deadline {
+                shell.pump();
+                if let Some(cap) = shell.capture.as_ref() {
+                    debug_tail = sanitize_terminal_stream(&cap.raw);
+                    if debug_tail.len() > 4000 {
+                        debug_tail = debug_tail[debug_tail.len() - 4000..].to_owned();
+                    }
                 }
+                if let Some(outcome) = shell.take_exec_outcome() {
+                    result = Some(outcome);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            if let Some(result) = shell.take_exec_outcome() {
-                second = Some(result);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            let outcome = match result {
+                Some(Ok(outcome)) => outcome,
+                Some(Err(error)) => panic!(
+                    "command round {round} failed: {error}\n--- capture tail ---\n{debug_tail}\n--- screen ---\n{}",
+                    shell.screen_text()
+                ),
+                None => panic!(
+                    "command round {round} timed out\n--- capture tail ---\n{debug_tail}\n--- screen ---\n{}",
+                    shell.screen_text()
+                ),
+            };
+            assert_eq!(outcome.exit_code, 0, "round {round} output: {:?}", outcome.output);
+            assert!(
+                outcome.output.contains(&marker),
+                "round {round} captured: {:?}",
+                outcome.output
+            );
         }
-        let second = match second {
-            Some(Ok(outcome)) => outcome,
-            Some(Err(error)) => panic!(
-                "second command failed: {error}\n--- capture tail ---\n{debug_tail}\n--- screen ---\n{}",
-                shell.screen_text()
-            ),
-            None => panic!(
-                "second command timed out\n--- capture tail ---\n{debug_tail}\n--- screen ---\n{}",
-                shell.screen_text()
-            ),
-        };
-        assert_eq!(second.exit_code, 0);
-        assert!(second.output.contains("again"), "captured: {:?}", second.output);
     }
 }
