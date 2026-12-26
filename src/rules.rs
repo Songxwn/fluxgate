@@ -80,7 +80,7 @@ pub fn guarded(table: &str, snapshot: &str, action: &str) -> String {
     format!("rules=$({}) || exit 1\nsum=$(printf '%s' \"$rules\" | sha256sum) || exit 1\n[ \"${{sum%% *}}\" = '{hash}' ] || {{ echo 'Rules changed; refresh first' >&2; exit 2; }}\n{action}", list(table))
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Rule {
     pub chain: String,
     pub number: usize,

@@ -255,13 +255,13 @@ mod tests {
         sessions.name = "测试".into();
         sessions.write_to(file.clone(), None).unwrap();
         let loaded: BTreeMap<String, Profile> =
-            serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(loaded["production"].conn == p.conn);
         assert_eq!(loaded["production"].table, "nat");
         assert!(!loaded.contains_key("测试"));
         // The file is plain JSON and never contains a password field.
-        let text = fs::read_to_string(file).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
         assert!(!text.contains("password"));
     }
 }

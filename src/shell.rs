@@ -335,7 +335,7 @@ impl Shell {
                 if focused {
                     accent.gamma_multiply(0.75)
                 } else {
-                    Color32::from_rgb(0x253956)
+                    crate::appearance::rgb(0x253956)
                 },
             ),
             StrokeKind::Inside,
@@ -437,13 +437,13 @@ impl Shell {
                 pos2(rect.right() - 248.0, rect.top() + 10.0),
                 vec2(236.0, 24.0),
             );
-            painter.rect_filled(badge, 6, Color32::from_rgb(0x13233e));
+            painter.rect_filled(badge, 6, crate::appearance::rgb(0x13233e));
             painter.text(
                 badge.center(),
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(12.0),
-                Color32::from_rgb(0x9fd8ff),
+                crate::appearance::rgb(0x9fd8ff),
             );
         }
 
@@ -452,7 +452,7 @@ impl Shell {
                 pos2(rect.right() - 196.0, rect.bottom() - 32.0),
                 vec2(184.0, 24.0),
             );
-            painter.rect_filled(badge, 6, Color32::from_rgb(0x2a1a2a));
+            painter.rect_filled(badge, 6, crate::appearance::rgb(0x2a1a2a));
             let text = match &self.state {
                 State::Exited(code) => format!("会话已结束 · exit {code}"),
                 State::Disconnected => "会话已断开".to_string(),
@@ -647,7 +647,6 @@ fn vt_color(color: vt100::Color, default: Color32) -> Color32 {
         vt100::Color::Default => default,
         vt100::Color::Idx(index) => index_color(index),
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
-        _ => default,
     }
 }
 

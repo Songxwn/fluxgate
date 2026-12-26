@@ -62,7 +62,8 @@ mod tests {
         let mut edited = desk.rows[0].clone();
         edited.to = "10.0.0.9:9443".into();
         desk.batch.queue_edit(desk.rows[0].clone(), edited).unwrap();
-        desk.open_edit(&desk.rows[0]);
+        let original = desk.rows[0].clone();
+        desk.open_edit(&original);
         let draft = desk.draft.as_ref().unwrap();
         assert_eq!(draft.rule.to, "10.0.0.9:9443");
         assert_eq!(draft.original.as_ref().unwrap().to, "10.0.0.2:8443");
@@ -109,7 +110,8 @@ mod tests {
                         desk.list_ui(ui, 0.0);
                     });
                 });
-                desk.open_edit(&desk.rows[1]);
+                let to_edit = desk.rows[1].clone();
+                desk.open_edit(&to_edit);
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         desk.editor_ui(ui);

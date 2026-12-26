@@ -15,7 +15,7 @@ pub enum Auth {
     Key,
 }
 
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Connection {
     pub mode: Mode,
     pub host: String,
