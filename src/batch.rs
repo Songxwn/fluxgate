@@ -1,6 +1,9 @@
 use crate::rules::{self, Rule};
 
 pub const MAX_CHANGES: usize = 200;
+/// The generated script travels as one OpenSSH argument; Windows caps a process command
+/// line at 32767 UTF-16 units. Keep a generous margin so even multi-byte comments fit.
+pub const MAX_SCRIPT_BYTES: usize = 24_000;
 
 /// A rule staged for the next confirmed batch. Nothing is executed until the
 /// whole batch is reviewed and the user presses Confirm.
@@ -92,18 +95,6 @@ impl Batch {
             Change::Replace { updated, .. } => Some(updated),
             _ => None,
         })
-    }
-
-    /// Removes any staged edit or deletion for a loaded rule (used before reopening the editor).
-    pub fn cancel_for(&mut self, original: &Rule) {
-        let wanted = key(original);
-        self.changes.retain(|c| match c {
-            Change::Replace {
-                original: staged, ..
-            } => key(staged) != wanted,
-            Change::Delete(rule) => key(rule) != wanted,
-            Change::Add(_) => true,
-        });
     }
 
     fn ensure_room(&self) -> Result<(), String> {
@@ -231,7 +222,14 @@ impl Batch {
         if commands.is_empty() {
             return Err("没有待应用的变更".into());
         }
-        Ok(rules::guarded(table, snapshot, &commands.join("\n")))
+        let script = rules::guarded(table, snapshot, &commands.join("\n"));
+        if script.len() > MAX_SCRIPT_BYTES {
+            return Err(format!(
+                "待应用脚本过长（{} 字节，上限 {MAX_SCRIPT_BYTES} 字节），请分多批应用。",
+                script.len()
+            ));
+        }
+        Ok(script)
     }
 }
 
@@ -382,6 +380,37 @@ mod tests {
         assert_eq!(batch.len(), MAX_CHANGES);
         batch.remove(0);
         assert_eq!(batch.len(), MAX_CHANGES - 1);
+    }
+
+    #[test]
+    fn oversized_scripts_are_rejected_before_they_can_overflow_the_command_line() {
+        let mut batch = Batch::default();
+        // A single advanced rule may carry a very long comment; each staged copy adds it again.
+        let long_comment = "x".repeat(200);
+        for _ in 0..MAX_CHANGES {
+            let rule = Rule {
+                chain: "POSTROUTING".into(),
+                advanced: true,
+                spec: format!("-j SNAT --to-source 203.0.113.1 -m comment --comment {long_comment}"),
+                ..Default::default()
+            };
+            batch.queue_new(rule).unwrap();
+        }
+        // Commands alone are valid, but the guarded script is over the transport budget.
+        assert!(batch.commands("nat").is_ok());
+        let error = batch.script("nat", "-P POSTROUTING ACCEPT\n").unwrap_err();
+        assert!(error.contains("待应用脚本过长"), "{error}");
+        // A small batch of the same rules still works.
+        let mut small = Batch::default();
+        small
+            .queue_new(Rule {
+                chain: "POSTROUTING".into(),
+                advanced: true,
+                spec: "-j SNAT --to-source 203.0.113.1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(small.script("nat", "-P POSTROUTING ACCEPT\n").unwrap().len() < MAX_SCRIPT_BYTES);
     }
 
     #[test]

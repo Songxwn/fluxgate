@@ -20,6 +20,7 @@
   3. 第二步执行全部删除（`-D 链 完整规则参数`，精确匹配，不依赖会移位的序号）；
   4. 第三步执行全部追加（`-A 链 参数`）；
   5. 所有规则参数逐个加 shell 引号，备注中的 `$()`、引号等不会被本地或远端 shell 意外展开。
+  6. 生成的脚本作为单个 OpenSSH 参数传递，受 Windows 命令行长度限制；脚本超过 24000 字节时会拒绝并在确认前提示分多批应用。
 
 > 校验与修改之间不是数据库事务：请避免在确认执行期间用其他工具同时改动该表。执行完成后列表会标记为「需刷新」，刷新核对后再做持久化保存。
 
@@ -119,7 +120,7 @@
 
 ## 下载
 
-前往 [GitHub Releases](../../releases) 下载：
+前往 [GitHub Releases](https://github.com/Songxwn/fluxgate/releases) 下载：
 
 - `FluxGate-windows-amd64-setup.exe`：安装包（Inno Setup，可选择安装目录、创建桌面快捷方式）。
 - `FluxGate-windows-amd64.zip`：便携版（解压后运行 `FluxGate.exe`）。

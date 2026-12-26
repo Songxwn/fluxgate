@@ -782,6 +782,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("不能替换未从服务器读取的规则", "A rule that was not loaded from the server cannot be replaced."),
     ("待应用变更已达上限", "The staged change limit was reached"),
     ("没有待应用的变更", "There are no staged changes to apply."),
+    ("待应用脚本过长", "The staged script is too long; split it into smaller batches. "),
     (
         "规则参数为空，无法替换",
         "The rule specification is empty; the replacement is impossible.",

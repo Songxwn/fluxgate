@@ -69,8 +69,8 @@ mod tests {
         let draft = desk.draft.as_ref().unwrap();
         assert_eq!(draft.rule.to, "10.0.0.9:9443");
         assert_eq!(draft.original.as_ref().unwrap().to, "10.0.0.2:8443");
-        // Reopening an edited rule cancels its staged replacement until submitted again.
-        assert!(desk.batch.is_empty());
+        // Opening the editor must not drop the staged replacement if the user backs out.
+        assert_eq!(desk.batch.replace_count(), 1);
     }
 
     #[test]
@@ -1024,7 +1024,8 @@ impl Desk {
             .updated_for(rule)
             .cloned()
             .unwrap_or_else(|| rule.clone());
-        self.batch.cancel_for(rule);
+        // Keep any staged replacement in place: cancelling the editor preserves it, while
+        // submitting the editor updates it in place (or removes it when reverted to original).
         self.error.clear();
         self.draft = Some(Draft {
             rule: shown,
@@ -1376,11 +1377,23 @@ impl Desk {
             });
 
         if visible == 0 {
+            let filters_active = !query.is_empty()
+                || !self.filter_chain.is_empty()
+                || !self.filter_proto.is_empty()
+                || self.filter_target != 0;
             ui.add_space(14.);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(l.t("没有匹配的规则", "No matching rules")).strong());
-                if ui.button(l.t("清除过滤条件", "Clear filters")).clicked() {
-                    clear_filters = true;
+                if self.rows.is_empty() && !filters_active {
+                    ui.label(RichText::new(l.t("该表暂无规则", "This table has no rules yet")).strong());
+                    ui.weak(l.t(
+                        "使用上方按钮新增规则，加入队列后统一预览并应用。",
+                        "Use the buttons above to stage a new rule, then preview and apply the batch.",
+                    ));
+                } else {
+                    ui.label(RichText::new(l.t("没有匹配的规则", "No matching rules")).strong());
+                    if filters_active && ui.button(l.t("清除过滤条件", "Clear filters")).clicked() {
+                        clear_filters = true;
+                    }
                 }
             });
         }
