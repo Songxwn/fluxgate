@@ -2356,13 +2356,13 @@ impl Desk {
                 }
             }
             ui.separator();
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("pair-editor-scroll")
                 .max_height((ui.available_height() - 96.0).max(160.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Grid::new("pair-fields")
-                        .spacing([24., 10.])
+                        .spacing([18., 9.])
                         .show(ui, |ui| {
                             ui.label(l.t("协议", "Protocol"));
                             ui.horizontal(|ui| {
@@ -2370,70 +2370,74 @@ impl Desk {
                                     ui.selectable_value(&mut draft.form.proto, p.into(), p);
                                 }
                             });
+                            field_w(
+                                ui,
+                                l.t("备注（两条规则共用，可选）", "Comment (shared, optional)"),
+                                &mut draft.form.comment,
+                                l.t("可选", "Optional"),
+                                200.,
+                            );
                             ui.end_row();
                             field_w(
                                 ui,
                                 l.t("源 IP / CIDR（客户端）", "Source IP / CIDR (client)"),
                                 &mut draft.form.src,
                                 "103.236.56.202",
-                                400.,
+                                200.,
                             );
                             field_w(
                                 ui,
                                 l.t("外部目的 IP（映射入口 VIP）", "External destination IP (VIP)"),
                                 &mut draft.form.vip,
                                 "122.9.62.176",
-                                400.,
+                                200.,
                             );
+                            ui.end_row();
                             field_w(
                                 ui,
                                 l.t("外部端口", "External port"),
                                 &mut draft.form.ext_port,
                                 "51001",
-                                400.,
+                                200.,
                             );
                             field_w(
                                 ui,
                                 l.t("内部主机 IP", "Internal host IP"),
                                 &mut draft.form.internal_ip,
                                 "172.29.10.246",
-                                400.,
+                                200.,
                             );
+                            ui.end_row();
                             field_w(
                                 ui,
                                 l.t("内部端口", "Internal port"),
                                 &mut draft.form.int_port,
                                 "2307",
-                                400.,
+                                200.,
                             );
                             field_w(
                                 ui,
                                 l.t("SNAT 源地址（回程）", "SNAT to-source (return)"),
                                 &mut draft.form.snat_to,
                                 "192.168.252.114",
-                                400.,
+                                200.,
                             );
+                            ui.end_row();
                             field_w(
                                 ui,
                                 l.t("DNAT 入接口（可选）", "DNAT input interface (optional)"),
                                 &mut draft.form.in_iface,
-                                l.t("留空表示不限制，例如 eth0", "Blank for any, e.g. eth0"),
-                                400.,
+                                l.t("留空或如 eth0", "Blank or e.g. eth0"),
+                                200.,
                             );
                             field_w(
                                 ui,
                                 l.t("SNAT 出接口（可选）", "SNAT output interface (optional)"),
                                 &mut draft.form.out_iface,
-                                l.t("留空表示不限制，例如 eth0", "Blank for any, e.g. eth0"),
-                                400.,
+                                l.t("留空或如 eth0", "Blank or e.g. eth0"),
+                                200.,
                             );
-                            field_w(
-                                ui,
-                                l.t("备注（两条规则共用，可选）", "Comment (shared, optional)"),
-                                &mut draft.form.comment,
-                                l.t("可选", "Optional"),
-                                400.,
-                            );
+                            ui.end_row();
                         });
                     ui.add_space(6.);
                     let preview = build_pair(&draft.form);
