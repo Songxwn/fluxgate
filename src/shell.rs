@@ -338,7 +338,7 @@ impl Shell {
                 let text = sanitize_terminal_stream(&cap.raw);
                 match cap.phase {
                     CapPhase::WaitingBegin => {
-                        if find_exact_line(&text, &cap.begin).is_some() {
+                        if text.contains(&cap.begin) {
                             Action::SendPayload(cap.payload.clone())
                         } else if cap.started.elapsed() > BEGIN_TIMEOUT {
                             Action::Abort(
