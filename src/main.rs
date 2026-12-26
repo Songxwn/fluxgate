@@ -250,9 +250,79 @@ fn main() -> eframe::Result {
             install_fonts(ctx);
             let prefs = Preferences::load();
             prefs.apply(ctx);
+            if std::env::args().any(|a| a == "--demo") {
+                return Ok(Box::new(demo_desk(prefs)));
+            }
             Ok(Box::new(Desk::new(Sessions::load(), prefs)))
         }),
     )
+}
+
+fn demo_desk(prefs: Preferences) -> Desk {
+    const SAMPLE: &str = "-P PREROUTING ACCEPT\n-P POSTROUTING ACCEPT\n\
+-A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307\n\
+-A PREROUTING -s 103.236.56.210/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51002 -j DNAT --to-destination 172.29.10.247:2308\n\
+-A PREROUTING -p tcp -m tcp --dport 8443 -j DNAT --to-destination 10.20.0.11:8443\n\
+-A POSTROUTING -s 103.236.56.202/32 -d 172.29.10.246/32 -p tcp -m tcp --dport 2307 -j SNAT --to-source 192.168.252.114\n\
+-A POSTROUTING -s 103.236.56.210/32 -d 172.29.10.247/32 -p tcp -m tcp --dport 2308 -j SNAT --to-source 192.168.252.115\n\
+-A POSTROUTING -s 10.20.0.0/24 -o eth0 -j SNAT --to-source 203.0.113.10\n\
+-A POSTROUTING -j MASQUERADE\n";
+    let (chains, rows) = rules::parse(SAMPLE).unwrap();
+    let mut desk = Desk::new(Sessions::default(), prefs);
+    desk.conn.host = "jms.example.com".into();
+    desk.conn.user = "alice".into();
+    desk.conn.port = "2222".into();
+    desk.conn.auth = Auth::Password;
+    desk.chains = chains;
+    desk.rows = rows;
+    desk.detected = Some(System::Debian);
+    desk.system = Some(System::Debian);
+    desk.loaded = true;
+    desk.snapshot = SAMPLE.into();
+    desk.status = "演示模式：示例规则仅保存在内存中，不会连接任何服务器。".into();
+    let stage = |desk: &mut Desk| {
+        let mut form = PairForm::from_rules(&desk.rows[0], &desk.rows[3]);
+        form.snat_to = "192.168.252.200".into();
+        if let Ok((d, s)) = build_pair(&form) {
+            let _ = desk
+                .batch
+                .queue_pair_edit(desk.rows[0].clone(), d, desk.rows[3].clone(), s);
+        }
+        let _ = desk
+            .batch
+            .toggle_pair_delete(&desk.rows[1], &desk.rows[4]);
+    };
+    match std::env::var("FLUXGATE_DEMO_VIEW").as_deref() {
+        Ok("staged") => stage(&mut desk),
+        Ok("confirm") => {
+            stage(&mut desk);
+            desk.prepare_batch();
+        }
+        Ok("pair-new") => {
+            desk.open_pair_new();
+            if let Some(draft) = desk.pair_draft.as_mut() {
+                draft.form = PairForm {
+                    src: "103.236.56.202".into(),
+                    vip: "122.9.62.176".into(),
+                    proto: "tcp".into(),
+                    ext_port: "51001".into(),
+                    internal_ip: "172.29.10.246".into(),
+                    int_port: "2307".into(),
+                    snat_to: "192.168.252.114".into(),
+                    comment: "VIP 51001 -> 172.29.10.246:2307".into(),
+                    ..Default::default()
+                };
+            }
+        }
+        Ok("pair-edit") => {
+            let d = desk.rows[0].clone();
+            let s = desk.rows[3].clone();
+            desk.open_pair_edit(&d, &s);
+        }
+        Ok("shell") => desk.workspace = 1,
+        _ => {}
+    }
+    desk
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -2713,6 +2783,10 @@ impl eframe::App for Desk {
                 }
             });
         let l = self.prefs;
+        if self.exec_task.is_some() {
+            // The interactive Shell must stay visible while a confirmed command runs in it.
+            self.workspace = 1;
+        }
         if previous != l {
             l.apply(ctx);
             self.save_error = l.save().is_err();
