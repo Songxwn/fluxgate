@@ -37,6 +37,9 @@ enum CapPhase {
 struct Capture {
     begin: String,
     end: String,
+    /// Saved shell prompt variable names, used to restore PS1/PS2 if the command times out.
+    ps1_var: String,
+    ps2_var: String,
     payload: Vec<u8>,
     phase: CapPhase,
     raw: Vec<u8>,
@@ -234,6 +237,8 @@ impl Shell {
         self.capture = Some(Capture {
             begin,
             end,
+            ps1_var: ps1,
+            ps2_var: ps2,
             payload,
             phase: CapPhase::WaitingBegin,
             raw: Vec::new(),
@@ -330,7 +335,11 @@ impl Shell {
             Wait,
             SendPayload(Vec<u8>),
             Finish(Result<ExecOutcome, String>),
-            Abort(String),
+            Abort {
+                message: String,
+                /// Restore PS1/PS2 from the saved variables when phase 2 had already begun.
+                restore_prompt: bool,
+            },
         }
         let action = match self.capture.as_ref() {
             None => Action::Wait,
@@ -341,9 +350,10 @@ impl Shell {
                         if text.contains(&cap.begin) {
                             Action::SendPayload(cap.payload.clone())
                         } else if cap.started.elapsed() > BEGIN_TIMEOUT {
-                            Action::Abort(
-                                "在交互 Shell 中未检测到命令开始标记。请确认已完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的 Shell 提示符后再试。".into(),
-                            )
+                            Action::Abort {
+                                message: "在交互 Shell 中未检测到命令开始标记。请确认已完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的 Shell 提示符后再试。".into(),
+                                restore_prompt: false,
+                            }
                         } else {
                             Action::Wait
                         }
@@ -352,7 +362,10 @@ impl Shell {
                         if let Some((output, exit_code)) = extract_completed(&text, &cap.begin, &cap.end) {
                             Action::Finish(Ok(ExecOutcome { output, exit_code }))
                         } else if cap.started.elapsed() > RUN_TIMEOUT {
-                            Action::Abort("在交互 Shell 中执行命令超时，已中止。".into())
+                            Action::Abort {
+                                message: "在交互 Shell 中执行命令超时，已中止。".into(),
+                                restore_prompt: true,
+                            }
                         } else {
                             Action::Wait
                         }
@@ -375,11 +388,24 @@ impl Shell {
                 self.pending_outcome = Some(outcome);
                 self.settle_until = Some(Instant::now() + Duration::from_millis(160));
             }
-            Action::Abort(message) => {
-                self.capture = None;
-                // Interrupt whatever is pending and make sure terminal echo is restored.
+            Action::Abort {
+                message,
+                restore_prompt,
+            } => {
+                let vars = self
+                    .capture
+                    .take()
+                    .map(|cap| (cap.ps1_var, cap.ps2_var));
+                // Interrupt whatever is pending and make sure echo (and the prompt) is restored.
                 self.send(b"\x03");
-                self.send(b"\rstty echo\r");
+                if let (true, Some((ps1, ps2))) = (restore_prompt, vars) {
+                    let restore = format!(
+                        "\rstty echo; PS1=${ps1}; PS2=${ps2}; unset __fg_rc {ps1} {ps2}\r"
+                    );
+                    self.send(restore.as_bytes());
+                } else {
+                    self.send(b"\rstty echo\r");
+                }
                 self.exec_outcome = Some(Err(message));
             }
         }

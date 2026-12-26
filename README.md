@@ -1,4 +1,4 @@
-# FluxGate
+﻿# FluxGate
 
 **SSH × iptables NAT 控制台** —— 一款为网络运维打造的 Windows 桌面客户端：把所有规则命令放进同一个交互式 SSH Shell 窗口里执行，支持 **成对 NAT 规则（DNAT + SNAT）** 的创建、修改、删除，也支持筛选查询、批量暂存、执行前确认与持久化保存。
 
@@ -154,8 +154,8 @@ FluxGate 将这种组合作为一等公民：
 ```powershell
 # 先更新 Cargo.toml / installer/fluxgate.iss 中的版本号并提交
 git push origin main
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 ## 代码结构
