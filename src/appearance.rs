@@ -685,55 +685,6 @@ pub fn terminal_art(ui: &mut Ui, time: f32) {
     }
 }
 
-/// Radar rings, bouncing dots and an indeterminate bar shown while a command runs.
-pub fn activity(ui: &mut Ui, time: f32, label: &str) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 320.), egui::Sense::hover());
-    let p = ui.painter();
-    let c = pos2(rect.center().x, rect.top() + 120.0);
-    let color = accent(ui);
-    let blue_c = ui.visuals().selection.stroke.color;
-    let t = time;
-
-    glow(p, c, 120.0, blue_c, 0.12 + 0.05 * (t * 1.8).sin());
-    for i in 0..3 {
-        let phase = (t * 0.65 + i as f32 / 3.0).fract();
-        p.circle_stroke(
-            c,
-            14.0 + phase * 54.0,
-            Stroke::new(2.0_f32, color.gamma_multiply((1.0 - phase) * 0.55)),
-        );
-    }
-    p.circle_filled(c, 24.0, color.gamma_multiply(0.16));
-    p.circle_filled(c, 15.0, blue_c.gamma_multiply(0.9));
-    for i in 0..3 {
-        let lift = (t * 5.0 - i as f32 * 0.8).sin() * 0.5 + 0.5;
-        let pos = c + vec2((i as f32 - 1.0) * 8.0, 2.5 - lift * 9.0);
-        p.circle_filled(pos, 2.6, Color32::WHITE.gamma_multiply(0.55 + 0.45 * lift));
-    }
-    let bar = Rect::from_center_size(
-        pos2(rect.center().x, c.y + 104.0),
-        vec2(width.min(260.0), 6.0),
-    );
-    p.rect_filled(bar, 3, color.gamma_multiply(0.14));
-    let phase = (t * 0.75).fract();
-    let seg = bar.width() * 0.34;
-    let x = bar.left() - seg + phase * (bar.width() + seg);
-    let left = x.max(bar.left());
-    let right = (x + seg).min(bar.right());
-    if right > left {
-        let seg_rect = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
-        p.with_clip_rect(bar).rect_filled(seg_rect, 3, color);
-    }
-    p.text(
-        pos2(rect.center().x, bar.bottom() + 26.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(16.0),
-        ui.visuals().weak_text_color(),
-    );
-}
-
 const MESSAGES: &[(&str, &str)] = &[
     (
         "请选择有效的私钥文件（绝对路径）",
@@ -817,4 +768,69 @@ const MESSAGES: &[(&str, &str)] = &[
     ("无法打开伪终端：", "Cannot open the pseudo terminal: "),
     ("无法读取终端输出：", "Cannot read terminal output: "),
     ("无法连接终端标准输入：", "Cannot open the terminal input stream: "),
+    (
+        "成对规则协议需为 tcp 或 udp",
+        "A paired rule must use TCP or UDP.",
+    ),
+    (
+        "请填写完整的成对规则：源 IP、外部目的 IP、外部端口、内部主机、内部端口和 SNAT 源地址",
+        "Complete the NAT pair: source IP, external destination IP, external port, internal host, internal port and SNAT address.",
+    ),
+    (
+        "外部端口和内部端口需为 1–65535 的单个端口",
+        "External and internal ports must each be a single port from 1 to 65535.",
+    ),
+    ("内部主机需为单个 IPv4 地址", "The internal host must be a single IPv4 address."),
+    ("单条规则命令过长", "A single rule command is too long; shorten the comment or arguments. "),
+    ("命令中存在过长的一行", "A rule line is too long; shorten the comment or arguments. "),
+    (
+        "交互 Shell 未连接或已结束，请重新连接并完成登录后再试。",
+        "The interactive Shell is not connected or has ended. Reconnect, complete login and try again.",
+    ),
+    (
+        "交互 Shell 中已有命令正在执行，请等待完成。",
+        "Another command is already running in the interactive Shell; wait for it to finish.",
+    ),
+    (
+        "规则文本与执行标记冲突，请稍后重试。",
+        "The rule text collides with an execution marker; try again.",
+    ),
+    (
+        "在交互 Shell 中未检测到命令开始标记。请确认已完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的 Shell 提示符后再试。",
+        "No command start marker appeared in the interactive Shell. Finish logging in (including OTP / bastion asset selection) and wait for the target Linux host's shell prompt, then try again.",
+    ),
+    (
+        "在交互 Shell 中执行命令超时，已中止。",
+        "The command timed out in the interactive Shell and was aborted.",
+    ),
+    ("交互 Shell 已结束，命令未完成。", "The interactive Shell ended before the command completed."),
+    ("交互 Shell 已断开，命令未完成。", "The interactive Shell was disconnected before the command completed."),
+    ("交互 Shell 已关闭，命令未完成。", "The interactive Shell was closed before the command completed."),
+    (
+        "交互 Shell 未连接或正忙，请先点击「连接 SSH」并完成登录后再试。",
+        "The interactive Shell is not connected or is busy. Connect SSH, complete login and try again.",
+    ),
+    (
+        "交互 Shell 未连接，请先点击「连接 SSH」并完成登录后再试。",
+        "The interactive Shell is not connected. Connect SSH, complete login and try again.",
+    ),
+    (
+        "连接信息已变更，请点击「连接 SSH」重新登录后再读取规则。",
+        "Connection settings changed. Connect SSH again, complete login, then load the rules.",
+    ),
+    ("规则表已切换，请读取该表的规则。", "Table changed. Load the rules for this table."),
+    (
+        "会话已载入，请点击「连接 SSH」完成登录。",
+        "Session loaded. Connect SSH and complete login.",
+    ),
+    (
+        "已将成对规则（DNAT + SNAT）加入待应用队列。",
+        "Staged the DNAT + SNAT pair. Nothing runs until you preview and apply the batch.",
+    ),
+    ("成对规则没有变化。", "The pair is unchanged."),
+    (
+        "已加入待应用队列：成对删除 DNAT + SNAT。",
+        "Staged a paired DNAT + SNAT deletion.",
+    ),
+    ("已取消该项（成对删除）。", "Paired deletion removed from the queue."),
 ];

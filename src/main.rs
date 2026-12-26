@@ -1,8 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod appearance;
-mod askpass;
 mod batch;
+mod pairs;
 mod remote;
 mod rules;
 mod sessions;
@@ -11,11 +11,11 @@ mod shell;
 use appearance::{accent, blue, card, danger, rgb, violet, warn, with_alpha, Preferences};
 use batch::{Batch, Change};
 use eframe::egui::{self, Color32, RichText, Stroke, Ui};
+use pairs::{build_pair, find_pairs, PairForm};
 use remote::{Auth, Connection, Mode, Request};
 use rules::{Rule, System};
 use sessions::{Profile, Sessions, TABLES};
-use shell::Shell;
-use std::sync::mpsc::{self, Receiver};
+use shell::{ExecOutcome, Shell};
 
 #[cfg(test)]
 mod tests {
@@ -83,7 +83,7 @@ mod tests {
             original: None,
         }));
         assert_eq!(desk.batch.add_count(), 1);
-        assert!(desk.pending.is_none() && desk.running.is_none());
+        assert!(desk.pending.is_none() && desk.exec_task.is_none());
         let mut bad = rule;
         bad.to = "300.1.1.1".into();
         assert!(!desk.queue_draft(Draft {
@@ -92,6 +92,101 @@ mod tests {
         }));
         assert!(!desk.error.is_empty());
         assert_eq!(desk.batch.add_count(), 1);
+    }
+
+    #[test]
+    fn pair_rows_open_edit_stage_both_sides_and_render() {
+        let ctx = egui::Context::default();
+        let mut desk = Desk::new(Sessions::default(), Preferences::default());
+        let sample = "-P PREROUTING ACCEPT\n-P POSTROUTING ACCEPT\n\
+-A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307\n\
+-A POSTROUTING -s 103.236.56.202/32 -d 172.29.10.246/32 -p tcp -m tcp --dport 2307 -j SNAT --to-source 192.168.252.114\n";
+        let (chains, rows) = rules::parse(sample).unwrap();
+        desk.chains = chains;
+        desk.rows = rows;
+        desk.snapshot = sample.into();
+        desk.loaded = true;
+        assert_eq!(find_pairs(&desk.rows), vec![(0, 1)]);
+        desk.prefs.apply(&ctx);
+        // Paired row rendering in the list.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desk.list_ui(ui, 0.0);
+            });
+        });
+        let dnat = desk.rows[0].clone();
+        let snat = desk.rows[1].clone();
+        desk.open_pair_edit(&dnat, &snat);
+        assert_eq!(desk.pair_draft.as_ref().unwrap().form.int_port, "2307");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desk.pair_editor_ui(ui);
+            });
+        });
+        // Submitting an unchanged pair is a no-op.
+        let unchanged = desk.pair_draft.clone().unwrap();
+        assert!(desk.queue_pair_draft(unchanged));
+        assert!(desk.batch.is_empty());
+        // Editing both ports stages two replacements at once.
+        let mut edited = desk.pair_draft.clone().unwrap();
+        edited.form.ext_port = "51002".into();
+        edited.form.int_port = "2308".into();
+        assert!(desk.queue_pair_draft(edited));
+        desk.pair_draft = None;
+        assert_eq!(desk.batch.replace_count(), 2);
+        // The list now renders the pending pair (prefilled from the staged edits).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desk.list_ui(ui, 0.0);
+            });
+        });
+        // Pair deletion supersedes the staged pair edit, and undo restores an empty queue.
+        desk.stage_pair_delete(&dnat, &snat);
+        assert_eq!(desk.batch.replace_count(), 0);
+        assert_eq!(desk.batch.delete_count(), 2);
+        desk.stage_pair_delete(&dnat, &snat);
+        assert!(desk.batch.is_empty());
+    }
+
+    #[test]
+    fn pair_creation_stages_dnat_then_snat_into_the_batch() {
+        let mut desk = loaded_desk();
+        desk.open_pair_new();
+        desk.pair_draft.as_mut().unwrap().form = PairForm {
+            src: "103.236.56.202".into(),
+            vip: "122.9.62.176".into(),
+            proto: "tcp".into(),
+            ext_port: "51001".into(),
+            internal_ip: "172.29.10.246".into(),
+            int_port: "2307".into(),
+            snat_to: "192.168.252.114".into(),
+            ..Default::default()
+        };
+        let draft = desk.pair_draft.clone().unwrap();
+        assert!(desk.queue_pair_draft(draft));
+        assert_eq!(desk.batch.add_count(), 2);
+        desk.pair_draft = None;
+        desk.conn.host = "203.0.113.10".into();
+        desk.conn.user = "ops".into();
+        desk.snapshot = "-P PREROUTING ACCEPT\n".into();
+        desk.loaded = true;
+        desk.stale = false;
+        // Only a preview is prepared; nothing is executed until confirmation.
+        desk.prepare_batch();
+        let (task, request) = desk.pending.as_ref().expect("batch confirmation must be prepared");
+        assert_eq!(*task, Task::Write);
+        let preview = request.preview();
+        assert_eq!(preview.lines().count(), 2);
+        assert!(preview.lines().next().unwrap().contains("-A PREROUTING"));
+        assert!(preview.lines().nth(1).unwrap().contains("-A POSTROUTING"));
+        // Prepare opened the confirmation page in the Rules workspace.
+        assert_eq!(desk.workspace, 0);
+        // No shell is running, so confirming drops the pending request with a clear message.
+        desk.start_pending(&egui::Context::default());
+        assert!(desk.pending.is_none());
+        assert!(desk.exec_task.is_none());
+        assert!(desk.failed);
+        assert!(desk.status.contains("交互 Shell 未连接"));
     }
 
     #[test]
@@ -139,9 +234,6 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
-    if std::env::var_os("FLUXGATE_ASKPASS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return askpass::run();
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("fluxgate")
@@ -182,17 +274,21 @@ enum Task {
     Save,
 }
 
-type Output = Result<std::process::Output, String>;
-
 #[derive(Clone)]
 struct Draft {
     rule: Rule,
     original: Option<Rule>,
 }
 
+#[derive(Clone)]
+struct PairDraft {
+    /// Original loaded (DNAT, SNAT) rules when editing; `None` creates a new pair.
+    original: Option<(Rule, Rule)>,
+    form: PairForm,
+}
+
 struct Desk {
     sessions: Sessions,
-    password: zeroize::Zeroizing<String>,
     prefs: Preferences,
     save_error: bool,
     conn: Connection,
@@ -208,10 +304,12 @@ struct Desk {
     filter_chain: String,
     filter_proto: String,
     draft: Option<Draft>,
+    pair_draft: Option<PairDraft>,
     batch: Batch,
     error: String,
     pending: Option<(Task, Request)>,
-    running: Option<(Task, Receiver<Output>)>,
+    /// The confirmed command currently running inside the interactive shell session.
+    exec_task: Option<Task>,
     status: String,
     show_full: bool,
     loaded: bool,
@@ -224,9 +322,14 @@ struct Desk {
 
 impl Desk {
     fn new(sessions: Sessions, prefs: Preferences) -> Self {
+        let status = prefs
+            .t(
+                "填写连接信息，点击「连接 SSH」在交互 Shell 中完成登录；之后所有规则命令都在该 Shell 窗口内执行。",
+                "Enter connection details, click Connect SSH and log in inside the interactive Shell; all rule commands then run in that Shell window.",
+            )
+            .to_owned();
         Self {
             sessions,
-            password: Default::default(),
             prefs,
             save_error: false,
             conn: Connection {
@@ -245,11 +348,12 @@ impl Desk {
             filter_chain: String::new(),
             filter_proto: String::new(),
             draft: None,
+            pair_draft: None,
             batch: Batch::default(),
             error: String::new(),
             pending: None,
-            running: None,
-            status: "填写连接信息，点击「读取规则」并确认命令。".into(),
+            exec_task: None,
+            status,
             show_full: false,
             loaded: false,
             stale: false,
@@ -265,20 +369,22 @@ fn primary(ui: &mut Ui, label: &str) -> bool {
     appearance::primary_button(ui, true, label)
 }
 
-fn primary_wide(ui: &mut Ui, label: &str) -> bool {
-    ui.add_sized(
-        [ui.available_width(), 38.],
-        egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(rgb(0x3d6df2)),
-    )
-    .clicked()
-}
-
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(label);
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
             .desired_width(236.),
+    );
+    ui.end_row();
+}
+
+fn field_w(ui: &mut Ui, label: &str, value: &mut String, hint: &str, width: f32) {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(width),
     );
     ui.end_row();
 }
@@ -354,11 +460,9 @@ impl Desk {
     fn view_tag(&self) -> u8 {
         if self.workspace == 1 {
             7
-        } else if self.running.is_some() {
-            1
         } else if self.pending.is_some() {
             2
-        } else if self.draft.is_some() {
+        } else if self.draft.is_some() || self.pair_draft.is_some() {
             5
         } else {
             6
@@ -374,6 +478,7 @@ impl Desk {
         self.chains.clear();
         self.rows.clear();
         self.draft = None;
+        self.pair_draft = None;
         self.batch.clear();
         self.error.clear();
         self.filter_chain.clear();
@@ -386,6 +491,10 @@ impl Desk {
             Ok(req) => {
                 self.pending = Some((task, req));
                 self.error.clear();
+                // The confirmation page lives in the Rules workspace, even when triggered
+                // from the sidebar while the interactive Shell is visible.
+                self.workspace = 0;
+                self.view_seen = u8::MAX;
             }
             Err(e) => {
                 self.failed = true;
@@ -393,6 +502,36 @@ impl Desk {
                 self.error = e;
             }
         }
+    }
+
+    fn terminal_running(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .map(|shell| shell.is_running())
+            .unwrap_or(false)
+    }
+
+    /// Rule commands never open a separate SSH connection. If no interactive shell is
+    /// running, open it and ask the user to finish logging in (password/OTP/bastion menu)
+    /// before clicking the action again.
+    fn ensure_shell(&mut self, ctx: &egui::Context, action: &str) -> bool {
+        if self.terminal_running() {
+            return true;
+        }
+        self.start_terminal(ctx);
+        if self.terminal_running() {
+            self.failed = false;
+            self.status = if self.prefs.english {
+                format!(
+                    "Interactive Shell opened. Complete SSH login (including OTP / bastion asset selection), reach the target host's shell prompt, then click \"{action}\" again."
+                )
+            } else {
+                format!(
+                    "已打开交互 Shell。请先完成登录（含 OTP / 堡垒机资产选择），到达目标主机 Shell 提示符后再次点击「{action}」。"
+                )
+            };
+        }
+        false
     }
 
     fn prepare_read(&mut self) {
@@ -426,46 +565,70 @@ impl Desk {
         }
     }
 
+    /// Executes the confirmed request inside the active interactive shell. The shell
+    /// becomes the focus of the window while the command runs; no new SSH process starts.
     fn start_pending(&mut self, ctx: &egui::Context) {
         let Some((task, request)) = self.pending.take() else {
             return;
         };
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        let password = if self.conn.auth == Auth::Password {
-            self.password.clone()
-        } else {
-            Default::default()
+        let ready = self
+            .terminal
+            .as_ref()
+            .map(|shell| shell.is_running() && !shell.is_busy())
+            .unwrap_or(false);
+        if !ready {
+            self.failed = true;
+            self.status = "交互 Shell 未连接或正忙，请先点击「连接 SSH」并完成登录后再试。".into();
+            return;
+        }
+        let result = match self.terminal.as_mut() {
+            Some(shell) => shell.execute(request.script()),
+            None => Err("交互 Shell 未连接，请先点击「连接 SSH」并完成登录后再试。".into()),
         };
-        std::thread::spawn(move || {
-            let _ = tx.send(request.run(password));
-            ctx.request_repaint();
-        });
-        self.running = Some((task, rx));
-        self.status = "正在等待 SSH 返回…".into();
-        self.failed = false;
+        match result {
+            Ok(()) => {
+                self.exec_task = Some(task);
+                self.workspace = 1;
+                self.view_seen = u8::MAX;
+                self.failed = false;
+                self.status = self
+                    .prefs
+                    .t(
+                        "正在交互 Shell 窗口中执行已确认的命令…",
+                        "Running the confirmed command in the interactive Shell…",
+                    )
+                    .into();
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                self.failed = true;
+                self.status = e;
+            }
+        }
     }
 
-    fn finish(&mut self, task: Task, output: Output) {
-        let decoded = output.and_then(|out| {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8(out.stdout)
-                .map_err(|_| "远端输出不是 UTF-8".to_string())?;
-            if !out.status.success() {
-                let extra = [stderr.trim(), stdout.trim()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Err(if extra.is_empty() {
-                    format!("SSH / 远端命令失败 ({})", out.status)
+    /// Turns a finished shell execution into the same result shape the rule parser expects.
+    fn finish_shell(&mut self, task: Task, outcome: Result<ExecOutcome, String>) {
+        let decoded = match outcome {
+            Ok(out) if out.exit_code == 0 => Ok((out.output, String::new())),
+            Ok(out) => {
+                let text = out.output.trim();
+                Err(if text.is_empty() {
+                    format!("SSH / 远端命令失败 (exit {})", out.exit_code)
                 } else {
-                    format!("SSH / 远端命令失败 ({})\n{extra}", out.status)
-                });
+                    format!("SSH / 远端命令失败 (exit {})\n{text}", out.exit_code)
+                })
             }
-            Ok((stdout, stderr))
-        });
+            Err(e) => Err(e),
+        };
+        let success = decoded.is_ok();
         self.apply_result(task, decoded);
+        if success {
+            // Show the loaded/updated rule table immediately; the terminal output remains
+            // available in the interactive Shell tab.
+            self.workspace = 0;
+            self.view_seen = u8::MAX;
+        }
     }
 
     fn apply_result(&mut self, task: Task, output: Result<(String, String), String>) {
@@ -570,7 +733,7 @@ impl Desk {
         ui.heading(l.t("服务器连接", "Connection"));
         let mode = self.conn.mode;
         let modes = [
-            (Mode::Direct, l.t("SSH 直连", "Direct SSH")),
+            (Mode::Direct, l.t("SSH 直连 / 堡垒机", "Direct SSH / bastion")),
             (Mode::Proxy, l.t("SSH 跳板 · ProxyJump", "SSH ProxyJump")),
         ];
         egui::ComboBox::from_id_salt("mode")
@@ -591,9 +754,9 @@ impl Desk {
         }
         field(
             ui,
-            l.t("目标主机 / SSH 别名", "Host / SSH alias"),
+            l.t("目标主机 / 堡垒机地址", "Host / bastion gateway"),
             &mut self.conn.host,
-            "203.0.113.10",
+            "203.0.113.10 / jms.example.com",
         );
         field(
             ui,
@@ -611,8 +774,14 @@ impl Desk {
         ui.strong(l.t("SSH 认证方式", "SSH authentication"));
         let methods = [
             (Auth::Agent, l.t("自动 · SSH Agent / 配置", "Auto · SSH Agent / config")),
-            (Auth::Password, l.t("密码 / 动态口令 · 交互输入", "Password / OTP · prompt")),
-            (Auth::Key, l.t("私钥文件", "Private key file")),
+            (
+                Auth::Password,
+                l.t("密码 / OTP · 在 Shell 中输入", "Password / OTP · type in Shell"),
+            ),
+            (
+                Auth::Key,
+                l.t("私钥文件 · 在 Shell 中输入口令", "Private key · passphrase in Shell"),
+            ),
         ];
         egui::ComboBox::from_id_salt("auth")
             .width(238.)
@@ -622,9 +791,6 @@ impl Desk {
                     ui.selectable_value(&mut self.conn.auth, method, label);
                 }
             });
-        if before.0 != self.conn {
-            self.password = Default::default();
-        }
         match self.conn.auth {
             Auth::Agent => {
                 ui.weak(l.t(
@@ -633,15 +799,9 @@ impl Desk {
                 ));
             }
             Auth::Password => {
-                ui.add(
-                    egui::TextEdit::singleline(&mut *self.password)
-                        .password(true)
-                        .desired_width(236.)
-                        .hint_text(l.t("SSH 登录密码（可留空）", "SSH password (optional)")),
-                );
                 ui.weak(l.t(
-                    "仅本次运行使用，不写入会话文件；留空则连接时弹窗询问密码或动态口令。",
-                    "Memory only and never saved. Leave blank to be prompted for a password or OTP.",
+                    "连接 SSH 后在交互窗口中输入密码、OTP 或验证码；JumpServer 等堡垒机的菜单也在窗口中完成。应用不保存密码。",
+                    "Enter passwords, OTPs or verification codes in the interactive Shell after connecting. Bastion menus such as JumpServer are handled there too; nothing is saved.",
                 ));
             }
             Auth::Key => {
@@ -671,8 +831,8 @@ impl Desk {
                 )
                 .on_hover_text(&self.conn.key);
                 ui.weak(l.t(
-                    "例如 C:\\Users\\you\\.ssh\\id_ed25519；会话仅保存路径，不保存私钥内容。",
-                    "For example C:\\Users\\you\\.ssh\\id_ed25519. Sessions store the path, never key contents.",
+                    "会话仅保存路径，不保存私钥内容；加密私钥的口令在交互 Shell 中输入。",
+                    "Sessions store the path, never key contents. An encrypted key's passphrase is typed in the Shell.",
                 ));
             }
         }
@@ -688,20 +848,79 @@ impl Desk {
                     }
                 });
         });
-        if before.0 != self.conn || before.1 != self.table {
+        if before.0 != self.conn {
+            self.sessions.changed();
+            self.clear_rules();
+            // The running terminal belongs to the old connection settings; force a fresh login.
+            self.terminal = None;
+            self.search.clear();
+            self.failed = false;
+            self.status = "连接信息已变更，请点击「连接 SSH」重新登录后再读取规则。".into();
+        } else if before.1 != self.table {
             self.sessions.changed();
             self.clear_rules();
             self.search.clear();
             self.failed = false;
-            self.status = "连接或表已切换，请读取规则。".into();
+            self.status = "规则表已切换，请读取该表的规则。".into();
         }
         let reload = if self.snapshot.is_empty() {
             l.t("读取规则", "Load rules")
         } else {
             l.t("刷新规则", "Refresh rules")
         };
-        if primary_wide(ui, reload) {
-            self.prepare_read();
+        let mut reload_clicked = false;
+        let mut ssh_clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let width = ((ui.available_width() - 8.0) / 2.0).max(96.0);
+            if ui
+                .add_sized(
+                    [width, 38.],
+                    egui::Button::new(RichText::new(reload).strong().color(Color32::WHITE))
+                        .fill(rgb(0x3d6df2)),
+                )
+                .on_hover_text(l.t(
+                    "读取远端规则，执行前确认 sudo 命令。",
+                    "Load remote rules after confirming the sudo command.",
+                ))
+                .clicked()
+            {
+                reload_clicked = true;
+            }
+            let ssh_color = accent(ui);
+            let ssh_fill = mix(
+                ui.visuals().panel_fill,
+                ssh_color,
+                if l.dark { 0.16 } else { 0.12 },
+            );
+            if ui
+                .add_sized(
+                    [width, 38.],
+                    egui::Button::new(
+                        RichText::new(l.t("连接 SSH", "Connect SSH"))
+                            .strong()
+                            .color(ssh_color),
+                    )
+                    .fill(ssh_fill)
+                    .stroke(Stroke::new(1.0_f32, with_alpha(ssh_color, 0.6))),
+                )
+                .on_hover_text(l.t(
+                    "不读取规则，直接用当前连接信息打开交互式 Shell",
+                    "Open an interactive shell with the current connection, without loading rules",
+                ))
+                .clicked()
+            {
+                ssh_clicked = true;
+            }
+        });
+        if reload_clicked {
+            let action = l.t("读取规则", "Load rules");
+            if self.ensure_shell(ui.ctx(), action) {
+                self.prepare_read();
+            }
+        }
+        if ssh_clicked {
+            self.start_terminal(ui.ctx());
         }
         ui.separator();
         ui.strong(l.t("持久化 · 全部 IPv4 表", "Persistence · all IPv4 tables"));
@@ -729,17 +948,20 @@ impl Desk {
                     .min_size(egui::vec2(ui.available_width(), 34.)),
             )
             .on_hover_text(l.t(
-                "通过 iptables-save 写入系统规则文件，执行前需要确认。",
-                "Writes all IPv4 tables with iptables-save after confirmation.",
+                "通过 iptables-save 写入系统规则文件；命令在交互 Shell 内执行，执行前需要确认。",
+                "Writes all IPv4 tables with iptables-save inside the interactive Shell after confirmation.",
             ))
             .clicked()
         {
-            self.prepare_save();
+            let action = l.t("持久化保存", "Save persistently");
+            if self.ensure_shell(ui.ctx(), action) {
+                self.prepare_save();
+            }
         }
         ui.separator();
         ui.weak(l.t(
-            "OpenSSH · sudo -n · 每次执行均需确认",
-            "OpenSSH · sudo -n · every run needs confirmation",
+            "OpenSSH · sudo -n · 所有命令在交互 Shell 内执行",
+            "OpenSSH · sudo -n · every command runs inside the interactive Shell",
         ));
     }
 
@@ -749,14 +971,13 @@ impl Desk {
             .into_iter()
             .find(|t| *t == profile.table)
             .unwrap_or("nat");
-        self.password = Default::default();
         self.search.clear();
         self.clear_rules();
         self.terminal = None;
         self.workspace = 0;
         self.failed = false;
         self.view_seen = u8::MAX;
-        self.status = "会话已载入，请读取规则。".into();
+        self.status = "会话已载入，请点击「连接 SSH」完成登录。".into();
     }
 
     // ------------------------------------------------------------------ terminal
@@ -769,6 +990,8 @@ impl Desk {
                 match Shell::start(&args, &label, ctx) {
                     Ok(shell) => {
                         self.terminal = Some(shell);
+                        self.workspace = 1;
+                        self.view_seen = u8::MAX;
                         self.failed = false;
                         self.status = l.t("交互终端已启动。", "Interactive terminal started.").into();
                         ctx.request_repaint();
@@ -794,6 +1017,7 @@ impl Desk {
             shell.pump();
         }
         let running = self.terminal.as_ref().map(|s| s.is_running()).unwrap_or(false);
+        let busy = self.terminal.as_ref().map(|s| s.is_busy()).unwrap_or(false);
         let mut start = false;
         let mut close = false;
         let mut disconnect = false;
@@ -807,7 +1031,14 @@ impl Desk {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if running {
-                    if ui.button(l.t("断开终端", "Disconnect")).clicked() {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(l.t("断开终端", "Disconnect")))
+                        .on_disabled_hover_text(l.t(
+                            "已确认的命令正在执行，请等待完成",
+                            "A confirmed command is running; wait for it to finish",
+                        ))
+                        .clicked()
+                    {
                         disconnect = true;
                     }
                 } else if self.terminal.is_some() {
@@ -830,6 +1061,14 @@ impl Desk {
             // The terminal bar inside the dark surface.
             ui.horizontal(|ui| {
                 let (dot, status_text): (Color32, String) = match shell.state() {
+                    shell::State::Running if shell.is_busy() => (
+                        warn(ui),
+                        l.t(
+                            "正在交互 Shell 中执行已确认的命令 · 输入已锁定，完成前请勿关闭窗口",
+                            "Running the confirmed command in this Shell · input locked until it finishes",
+                        )
+                        .to_owned(),
+                    ),
                     shell::State::Running => (
                         accent(ui),
                         l.t("会话进行中 · 点击终端后直接输入，滚轮回看历史", "Session live · click the terminal and type; wheel scrolls history").to_owned(),
@@ -868,16 +1107,16 @@ impl Desk {
                         self.conn.port,
                         match self.conn.auth {
                             Auth::Agent => "Agent / config",
-                            Auth::Password => l.t("密码交互输入", "password prompt"),
-                            Auth::Key => l.t("私钥文件", "private key"),
+                            Auth::Password => l.t("密码 / OTP 在终端输入", "password / OTP in terminal"),
+                            Auth::Key => l.t("私钥 / 口令在终端输入", "key / passphrase in terminal"),
                         }
                     )
                 };
                 ui.label(summary);
                 ui.add_space(2.);
                 ui.weak(l.t(
-                    "内嵌终端适合登录、排查和手工运维。密码、私钥口令与 OTP 直接在终端中输入。",
-                    "Use the embedded terminal for login, troubleshooting and manual work. Passwords, key passphrases and OTPs are typed directly into it.",
+                    "连接后在窗口中完成登录（密码 / OTP / 私钥口令；JumpServer 等堡垒机也在此选择资产）。之后读取规则、批量应用和持久化保存都会在本窗口内执行。",
+                    "Complete login in this window (password / OTP / key passphrase, and any JumpServer asset menu). Rule loads, batch applies and persistence saves then run inside this same Shell.",
                 ));
                 ui.add_space(10.);
                 if primary(ui, l.t("连接终端", "Connect terminal")) {
@@ -885,8 +1124,8 @@ impl Desk {
                 }
                 ui.add_space(8.);
                 ui.weak(l.t(
-                    "交互终端中的命令直接发送到远端，不受规则批量确认保护；批量编辑仍走规则工作台的确认流程。",
-                    "Commands typed in the terminal go straight to the remote host; batch rule edits always use the confirmation flow in the rule workbench.",
+                    "在终端中手工输入的命令直接生效；规则工作台里的命令仍会先确认，再发送到本窗口执行。",
+                    "Commands you type here run immediately. Commands from the rule workbench still require confirmation, then execute in this window.",
                 ));
             });
         }
@@ -952,6 +1191,54 @@ impl Desk {
             rule.to,
             rule.comment,
             rule.spec
+        )
+        .to_lowercase();
+        haystack.contains(query)
+    }
+
+    /// Filtering for a paired DNAT + SNAT entry: chain/protocol filters match when either
+    /// member matches, and a target chip (SNAT or DNAT) always matches the pair.
+    fn pair_visible(&self, dnat: &Rule, snat: &Rule, query: &str) -> bool {
+        if !self.filter_chain.is_empty()
+            && dnat.chain != self.filter_chain
+            && snat.chain != self.filter_chain
+        {
+            return false;
+        }
+        if !self.filter_proto.is_empty() {
+            if self.filter_proto == "other" || dnat.proto != self.filter_proto {
+                return false;
+            }
+        }
+        if query.is_empty() {
+            return true;
+        }
+        let haystack = format!(
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            dnat.chain,
+            dnat.number,
+            dnat.target,
+            dnat.proto,
+            dnat.src,
+            dnat.sport,
+            dnat.dst,
+            dnat.dport,
+            dnat.to,
+            dnat.comment,
+            dnat.spec,
+            dnat.rendered_spec(),
+            snat.chain,
+            snat.number,
+            snat.target,
+            snat.proto,
+            snat.src,
+            snat.sport,
+            snat.dst,
+            snat.dport,
+            snat.to,
+            snat.comment,
+            snat.spec,
+            snat.rendered_spec()
         )
         .to_lowercase();
         haystack.contains(query)
@@ -1030,10 +1317,113 @@ impl Desk {
         }
     }
 
+    fn open_pair_new(&mut self) {
+        self.error.clear();
+        self.pair_draft = Some(PairDraft {
+            original: None,
+            form: PairForm::default(),
+        });
+    }
+
+    fn open_pair_edit(&mut self, dnat: &Rule, snat: &Rule) {
+        // Prefill any staged pair edit; cancelling the editor keeps that staged edit intact.
+        let shown_dnat = self
+            .batch
+            .updated_for(dnat)
+            .cloned()
+            .unwrap_or_else(|| dnat.clone());
+        let shown_snat = self
+            .batch
+            .updated_for(snat)
+            .cloned()
+            .unwrap_or_else(|| snat.clone());
+        self.error.clear();
+        self.pair_draft = Some(PairDraft {
+            original: Some((dnat.clone(), snat.clone())),
+            form: PairForm::from_rules(&shown_dnat, &shown_snat),
+        });
+    }
+
+    fn stage_pair_delete(&mut self, dnat: &Rule, snat: &Rule) {
+        match self.batch.toggle_pair_delete(dnat, snat) {
+            Ok(true) => {
+                self.failed = false;
+                self.status = self
+                    .prefs
+                    .t(
+                        "已加入待应用队列：成对删除 DNAT + SNAT。",
+                        "Staged a paired DNAT + SNAT deletion.",
+                    )
+                    .into();
+            }
+            Ok(false) => {
+                self.failed = false;
+                self.status = self
+                    .prefs
+                    .t("已取消该项（成对删除）。", "Paired deletion removed from the queue.")
+                    .into();
+            }
+            Err(e) => {
+                self.failed = true;
+                self.status = e;
+            }
+        }
+    }
+
+    fn queue_pair_draft(&mut self, draft: PairDraft) -> bool {
+        let (dnat, snat) = match build_pair(&draft.form) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.failed = true;
+                self.status = e.clone();
+                self.error = e;
+                return false;
+            }
+        };
+        let result = match draft.original {
+            None => self.batch.queue_pair(dnat, snat).map(|_| (true, true)),
+            Some((original_dnat, original_snat)) => {
+                self.batch
+                    .queue_pair_edit(original_dnat, dnat, original_snat, snat)
+            }
+        };
+        match result {
+            Ok((changed_dnat, changed_snat)) if changed_dnat || changed_snat => {
+                self.error.clear();
+                self.failed = false;
+                self.status = self
+                    .prefs
+                    .t(
+                        "已将成对规则（DNAT + SNAT）加入待应用队列。",
+                        "Staged the DNAT + SNAT pair. Nothing runs until you preview and apply.",
+                    )
+                    .into();
+                true
+            }
+            Ok(_) => {
+                self.error.clear();
+                self.failed = false;
+                self.status = self.prefs.t("成对规则没有变化。", "The pair is unchanged.").into();
+                true
+            }
+            Err(e) => {
+                self.failed = true;
+                self.status = e.clone();
+                self.error = e;
+                false
+            }
+        }
+    }
+
     fn list_ui(&mut self, ui: &mut Ui, time: f32) {
         let l = self.prefs;
         let mut focus_search = false;
-        if self.workspace == 0 && self.draft.is_none() && self.pending.is_none() && self.running.is_none() {
+        if self.workspace == 0
+            && self.draft.is_none()
+            && self.pair_draft.is_none()
+            && self.pending.is_none()
+            && self.exec_task.is_none()
+        {
             let typing = ui.ctx().wants_keyboard_input();
             let (slash, ctrl_enter) = ui.input(|i| {
                 (
@@ -1045,9 +1435,18 @@ impl Desk {
                 focus_search = true;
             }
             if ctrl_enter && !self.batch.is_empty() && !self.stale {
-                self.prepare_batch();
+                let action = l.t("预览并应用", "Preview & apply");
+                if self.ensure_shell(ui.ctx(), action) {
+                    self.prepare_batch();
+                }
             }
         }
+
+        let pair_links = if self.table == "nat" {
+            find_pairs(&self.rows)
+        } else {
+            Vec::new()
+        };
 
         ui.horizontal_wrapped(|ui| {
             ui.heading(
@@ -1062,6 +1461,13 @@ impl Desk {
             ui.add_space(4.);
             pill(ui, format!("{} {}", self.rows.len(), l.t("规则", "rules")), blue(ui));
             pill(ui, format!("{} {}", self.chains.len(), l.t("链", "chains")), violet(ui));
+            if !pair_links.is_empty() {
+                pill(
+                    ui,
+                    format!("{} {}", pair_links.len(), l.t("对规则", "pairs")),
+                    accent(ui),
+                );
+            }
             if !self.batch.is_empty() {
                 pill(ui, format!("{} {}", self.batch.len(), l.t("待应用", "staged")), warn(ui));
             }
@@ -1072,11 +1478,34 @@ impl Desk {
 
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
-            let can_edit = !self.chains.is_empty() && !self.stale && self.draft.is_none();
+            let can_edit = !self.chains.is_empty()
+                && !self.stale
+                && self.draft.is_none()
+                && self.pair_draft.is_none();
             ui.add_enabled_ui(can_edit, |ui| {
                 if self.table == "nat" {
+                    let pair_chains = self.chains.iter().any(|c| c == "PREROUTING")
+                        && self.chains.iter().any(|c| c == "POSTROUTING");
+                    if ui
+                        .add_enabled(
+                            pair_chains,
+                            egui::Button::new(
+                                RichText::new(l.t("+ 成对规则", "+ NAT pair"))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(rgb(0x6d4be0)),
+                        )
+                        .on_hover_text(l.t(
+                            "一次创建 DNAT（PREROUTING）+ 回程 SNAT（POSTROUTING）两条规则",
+                            "Create a DNAT (PREROUTING) rule and its return SNAT (POSTROUTING) rule together",
+                        ))
+                        .clicked()
+                    {
+                        self.open_pair_new();
+                    }
                     for t in ["SNAT", "DNAT"] {
-                        if primary(ui, &format!("+ {t}")) {
+                        if ui.button(format!("+ {t}")).clicked() {
                             self.open_new(t);
                         }
                     }
@@ -1210,12 +1639,12 @@ impl Desk {
                 appearance::network(ui, time);
                 ui.heading(l.t("连接并读取远程规则", "Connect and load remote rules"));
                 ui.label(l.t(
-                    "填写左侧连接信息，点击「读取规则」并确认命令。读取后即可批量暂存新增、修改和删除。",
-                    "Fill in the connection on the left, then Load rules and confirm the command. Afterwards you can stage adds, edits and deletions as one batch.",
+                    "先点击「连接 SSH」并在交互 Shell 中完成登录，再点击「读取规则」并确认；命令会在该 Shell 窗口内执行。",
+                    "Click Connect SSH and log in inside the interactive Shell, then Load rules and confirm; commands run inside that Shell window.",
                 ));
                 ui.weak(l.t(
-                    "首次连接请先在终端确认主机指纹，并为远端账号配置免密 sudo。",
-                    "Verify the host key once in a terminal and allow passwordless sudo for the remote account.",
+                    "支持密码 / OTP 与 JumpServer 等堡垒机；到达目标 Linux 主机提示符后，即可成对或单条暂存新增、修改和删除。",
+                    "Passwords, OTPs and bastion menus such as JumpServer are handled there. Once the target Linux prompt is ready, stage paired or single adds, edits and deletions.",
                 ));
             });
             return;
@@ -1226,8 +1655,16 @@ impl Desk {
         let scroll_height = (ui.available_height() - tray_reserve - 8.0).max(150.0);
         let mut delete_now: Option<Rule> = None;
         let mut edit_now: Option<Rule> = None;
+        let mut delete_pair_now: Option<(Rule, Rule)> = None;
+        let mut edit_pair_now: Option<(Rule, Rule)> = None;
         let mut visible = 0usize;
         let mut clear_filters = false;
+        let mut paired_dnat = vec![false; self.rows.len()];
+        let mut paired_snat = vec![false; self.rows.len()];
+        for &(dnat_index, snat_index) in &pair_links {
+            paired_dnat[dnat_index] = true;
+            paired_snat[snat_index] = true;
+        }
 
         egui::ScrollArea::both()
             .id_salt("rules-scroll")
@@ -1253,7 +1690,124 @@ impl Desk {
                         }
                         ui.end_row();
 
-                        for r in &self.rows {
+                        for (row_index, r) in self.rows.iter().enumerate() {
+                            if paired_snat[row_index] {
+                                // Rendered together with its DNAT partner.
+                                continue;
+                            }
+                            if paired_dnat[row_index] {
+                                let Some(&(_, snat_index)) =
+                                    pair_links.iter().find(|(d, _)| *d == row_index)
+                                else {
+                                    continue;
+                                };
+                                let snat = &self.rows[snat_index];
+                                if !self.pair_visible(r, snat, &query) {
+                                    continue;
+                                }
+                                visible += 1;
+                                let deleted = self.batch.delete_index(r).is_some()
+                                    && self.batch.delete_index(snat).is_some();
+                                let updated_dnat = self.batch.updated_for(r).cloned();
+                                let updated_snat = self.batch.updated_for(snat).cloned();
+                                let replaced = updated_dnat.is_some() || updated_snat.is_some();
+                                let shown_dnat = updated_dnat.as_ref().unwrap_or(r);
+                                let shown_snat = updated_snat.as_ref().unwrap_or(snat);
+
+                                ui.horizontal(|ui| {
+                                    if deleted {
+                                        if ui.small_button(l.t("撤销", "Undo")).clicked() {
+                                            delete_pair_now = Some((r.clone(), snat.clone()));
+                                        }
+                                    } else {
+                                        if ui
+                                            .add_enabled(
+                                                !self.stale,
+                                                egui::Button::new(l.t("编辑成对", "Edit pair")).small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            edit_pair_now = Some((r.clone(), snat.clone()));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.stale,
+                                                egui::Button::new(
+                                                    RichText::new(l.t("删除成对", "Delete pair"))
+                                                        .color(danger(ui)),
+                                                )
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_pair_now = Some((r.clone(), snat.clone()));
+                                        }
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{} #{}", r.chain, r.number)).strong(),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} #{}",
+                                                snat.chain, snat.number
+                                            ))
+                                            .weak()
+                                            .monospace(),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    if deleted {
+                                        ui.colored_label(danger(ui), RichText::new(l.t("待删除", "deleting")).size(11.5).strong());
+                                    } else if replaced {
+                                        ui.colored_label(warn(ui), RichText::new(l.t("待修改", "edited")).size(11.5).strong());
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    badge(ui, "DNAT", target_color(ui, "DNAT"));
+                                    badge(ui, "SNAT", target_color(ui, "SNAT"));
+                                });
+                                ui.label(if shown_dnat.proto.is_empty() {
+                                    l.t("全部", "all")
+                                } else {
+                                    shown_dnat.proto.as_str()
+                                });
+                                ui.monospace(endpoint(&shown_dnat.src, &shown_dnat.sport));
+                                ui.monospace(endpoint(&shown_dnat.dst, &shown_dnat.dport));
+                                ui.vertical(|ui| {
+                                    ui.monospace(shown_dnat.to.clone());
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(
+                                            accent(ui),
+                                            RichText::new(l.t("回程 SNAT", "return SNAT")).size(11.5).strong(),
+                                        );
+                                        ui.monospace(shown_snat.to.clone());
+                                    });
+                                });
+                                let comment = if !shown_dnat.comment.is_empty() {
+                                    shown_dnat.comment.clone()
+                                } else {
+                                    shown_snat.comment.clone()
+                                };
+                                let hover = format!(
+                                    "DNAT: {}\nSNAT: {}",
+                                    shown_dnat.rendered_spec(),
+                                    shown_snat.rendered_spec()
+                                );
+                                ui.label(if comment.is_empty() {
+                                    format!("{} + {}", r.chain, snat.chain)
+                                } else {
+                                    short(&comment, 34)
+                                })
+                                .on_hover_text(hover);
+                                ui.end_row();
+                                continue;
+                            }
                             if !self.visible(r, &query) {
                                 continue;
                             }
@@ -1356,6 +1910,12 @@ impl Desk {
             self.filter_chain.clear();
             self.filter_proto.clear();
             self.filter_target = 0;
+        }
+        if let Some((dnat, snat)) = edit_pair_now {
+            self.open_pair_edit(&dnat, &snat);
+        }
+        if let Some((dnat, snat)) = delete_pair_now {
+            self.stage_pair_delete(&dnat, &snat);
         }
         if let Some(r) = edit_now {
             self.open_edit(&r);
@@ -1508,7 +2068,10 @@ impl Desk {
             self.status = "待应用队列已清空。".into();
         }
         if apply_now {
-            self.prepare_batch();
+            let action = l.t("预览并应用", "Preview & apply");
+            if self.ensure_shell(ui.ctx(), action) {
+                self.prepare_batch();
+            }
         }
     }
 
@@ -1668,6 +2231,206 @@ impl Desk {
         }
     }
 
+    // ------------------------------------------------------------------ paired NAT editor
+
+    fn pair_editor_ui(&mut self, ui: &mut Ui) {
+        let l = self.prefs;
+        let mut submit = false;
+        let mut cancel = false;
+        let error_text = self.error.clone();
+        {
+            let Some(draft) = self.pair_draft.as_mut() else {
+                return;
+            };
+            let editing = draft.original.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(
+                    RichText::new(if editing {
+                        l.t("编辑成对规则", "Edit NAT pair")
+                    } else {
+                        l.t("新建成对规则", "New NAT pair")
+                    })
+                    .size(24.)
+                    .strong(),
+                );
+                ui.add_space(4.);
+                badge(ui, "DNAT · PREROUTING", target_color(ui, "DNAT"));
+                badge(ui, "SNAT · POSTROUTING", target_color(ui, "SNAT"));
+                pill(ui, l.t("同时暂存 2 条 · 不立即执行", "Both staged · nothing runs yet").to_owned(), warn(ui));
+            });
+            ui.add_space(2.);
+            ui.weak(l.t(
+                "适用于“指定源 IP 访问外部地址:端口 → 映射到内部主机:端口，并为该源 IP 的回程流量做 SNAT”的成对规则。",
+                "For a source-specific port forward: external VIP:port → internal host:port, plus the return SNAT for that same source.",
+            ));
+            if editing {
+                if let Some((dnat, snat)) = &draft.original {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(l.t("原规则：", "Current:"));
+                        ui.monospace(RichText::new(short(&dnat.spec, 58)).weak())
+                            .on_hover_text(&dnat.spec);
+                        ui.label("+");
+                        ui.monospace(RichText::new(short(&snat.spec, 58)).weak())
+                            .on_hover_text(&snat.spec);
+                    });
+                }
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("pair-editor-scroll")
+                .max_height((ui.available_height() - 96.0).max(160.0))
+                .show(ui, |ui| {
+                    egui::Grid::new("pair-fields")
+                        .spacing([24., 10.])
+                        .show(ui, |ui| {
+                            ui.label(l.t("协议", "Protocol"));
+                            ui.horizontal(|ui| {
+                                for p in ["tcp", "udp"] {
+                                    ui.selectable_value(&mut draft.form.proto, p.into(), p);
+                                }
+                            });
+                            ui.end_row();
+                            field_w(
+                                ui,
+                                l.t("源 IP / CIDR（客户端）", "Source IP / CIDR (client)"),
+                                &mut draft.form.src,
+                                "103.236.56.202",
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("外部目的 IP（映射入口 VIP）", "External destination IP (VIP)"),
+                                &mut draft.form.vip,
+                                "122.9.62.176",
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("外部端口", "External port"),
+                                &mut draft.form.ext_port,
+                                "51001",
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("内部主机 IP", "Internal host IP"),
+                                &mut draft.form.internal_ip,
+                                "172.29.10.246",
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("内部端口", "Internal port"),
+                                &mut draft.form.int_port,
+                                "2307",
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("SNAT 源地址（回程）", "SNAT to-source (return)"),
+                                &mut draft.form.snat_to,
+                                "192.168.252.114",
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("DNAT 入接口（可选）", "DNAT input interface (optional)"),
+                                &mut draft.form.in_iface,
+                                l.t("留空表示不限制，例如 eth0", "Blank for any, e.g. eth0"),
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("SNAT 出接口（可选）", "SNAT output interface (optional)"),
+                                &mut draft.form.out_iface,
+                                l.t("留空表示不限制，例如 eth0", "Blank for any, e.g. eth0"),
+                                400.,
+                            );
+                            field_w(
+                                ui,
+                                l.t("备注（两条规则共用，可选）", "Comment (shared, optional)"),
+                                &mut draft.form.comment,
+                                l.t("可选", "Optional"),
+                                400.,
+                            );
+                        });
+                    ui.add_space(6.);
+                    let preview = build_pair(&draft.form);
+                    egui::Frame::new()
+                        .fill(rgb(0x081120))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(rgb(0x8be9ff), 0.22)))
+                        .corner_radius(10)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.colored_label(
+                                rgb(0x79ead5),
+                                l.t(
+                                    "将生成的两条命令（确认后会在交互 Shell 窗口内通过 sudo 执行）",
+                                    "The two commands that will run in the interactive Shell under sudo after confirmation",
+                                ),
+                            );
+                            ui.add_space(4.);
+                            match &preview {
+                                Ok((dnat, snat)) => {
+                                    let down = dnat.action("nat", false).unwrap_or_default();
+                                    let sup = snat.action("nat", false).unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(format!("sudo {down}"))
+                                            .monospace()
+                                            .color(rgb(0xd9e9ff)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("sudo {sup}"))
+                                            .monospace()
+                                            .color(rgb(0xd9e9ff)),
+                                    );
+                                }
+                                Err(e) => {
+                                    ui.colored_label(rgb(0xffd479), l.message(e));
+                                }
+                            }
+                        });
+                    if !error_text.is_empty() {
+                        ui.add_space(6.);
+                        egui::Frame::new()
+                            .fill(with_alpha(danger(ui), 0.10))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(danger(ui), 0.4)))
+                            .corner_radius(8)
+                            .inner_margin(9)
+                            .show(ui, |ui| {
+                                ui.colored_label(danger(ui), l.message(&error_text));
+                            });
+                    }
+                });
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                let submit_label = if editing {
+                    l.t("暂存成对修改（DNAT + SNAT）", "Stage pair changes (DNAT + SNAT)")
+                } else {
+                    l.t("加入待应用队列（DNAT + SNAT）", "Stage NAT pair (DNAT + SNAT)")
+                };
+                submit = primary(ui, submit_label);
+                cancel = ui.button(l.t("取消", "Cancel")).clicked();
+            });
+            ui.weak(l.t(
+                "成对创建、成对修改、成对删除；加入队列不会执行任何命令，回到列表点击「预览并应用」并确认后才在交互 Shell 中执行。",
+                "Pairs are created, edited and deleted together. Staging runs nothing; return to the list, preview and apply, and confirm before anything runs in the interactive Shell.",
+            ));
+        }
+        if cancel {
+            self.pair_draft = None;
+            self.error.clear();
+        }
+        if submit {
+            if let Some(draft) = self.pair_draft.clone() {
+                if self.queue_pair_draft(draft) {
+                    self.pair_draft = None;
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ confirmation
 
     fn confirm_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -1695,6 +2458,26 @@ impl Desk {
                 badge(ui, &format!("{}@{}:{}", self.conn.user, self.conn.host, self.conn.port), accent(ui));
                 badge(ui, "sudo -n", warn(ui));
             });
+            ui.add_space(4.);
+            egui::Frame::new()
+                .fill(with_alpha(accent(ui), 0.08))
+                .stroke(Stroke::new(1.0_f32, with_alpha(accent(ui), 0.38)))
+                .corner_radius(8)
+                .inner_margin(9)
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        accent(ui),
+                        RichText::new(l.t(
+                            "▶ 在交互 Shell 窗口中执行 · 不会另开 SSH 连接",
+                            "▶ Runs inside the interactive Shell window · no separate SSH connection",
+                        ))
+                        .strong(),
+                    );
+                    ui.label(l.t(
+                        "确认后将切到「交互 Shell」，把命令注入当前已登录的会话。请确保已完成登录（含密码 / OTP / 堡垒机资产选择），并停在目标 Linux 主机的 Shell 提示符。",
+                        "After confirming, the window switches to the interactive Shell and injects the command into the logged-in session. Make sure login (password / OTP / bastion asset selection) is complete and the target Linux host is showing its shell prompt.",
+                    ));
+                });
             ui.add_space(4.);
 
             match task {
@@ -1854,9 +2637,9 @@ impl Desk {
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 let label = match task {
-                    Task::Read => l.t("确认执行读取", "Confirm and read"),
-                    Task::Write => l.t("确认执行全部变更", "Confirm and run batch"),
-                    Task::Save => l.t("确认持久化保存", "Confirm and save"),
+                    Task::Read => l.t("确认并在 Shell 中读取", "Confirm and read in Shell"),
+                    Task::Write => l.t("确认并在 Shell 中执行全部变更", "Confirm and run batch in Shell"),
+                    Task::Save => l.t("确认并在 Shell 中保存", "Confirm and save in Shell"),
                 };
                 run = primary(ui, label);
                 back = ui.button(l.t("返回", "Back")).on_hover_text(if task == Task::Write {
@@ -1883,21 +2666,23 @@ impl Desk {
 
 impl eframe::App for Desk {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        // Poll the background SSH worker.
-        let finished = if let Some((task, rx)) = &self.running {
-            match rx.try_recv() {
-                Ok(out) => Some((*task, out)),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some((*task, Err("SSH 工作线程中断，请重新读取".to_string())))
+        // Confirmed commands run inside the interactive shell session, not in a separate
+        // SSH process. Poll for their captured result here.
+        if let Some(task) = self.exec_task {
+            let outcome = match self.terminal.as_mut() {
+                Some(shell) => {
+                    shell.pump();
+                    shell.take_exec_outcome()
                 }
+                None => Some(Err("交互 Shell 已关闭，命令未完成。".to_string())),
+            };
+            if let Some(outcome) = outcome {
+                self.exec_task = None;
+                self.finish_shell(task, outcome);
+            } else {
+                // Keep the interactive Shell visible while the command is running.
+                self.workspace = 1;
             }
-        } else {
-            None
-        };
-        if let Some((task, out)) = finished {
-            self.running = None;
-            self.finish(task, out);
         }
 
         let previous = self.prefs;
@@ -1911,7 +2696,7 @@ impl eframe::App for Desk {
             )
             .show(ctx, |ui| {
                 self.prefs
-                    .header(ui, &mut self.workspace, self.running.is_some(), time);
+                    .header(ui, &mut self.workspace, self.exec_task.is_some(), time);
                 let rect = ui.max_rect();
                 let line = ctx.style().visuals.window_stroke.color;
                 ui.painter()
@@ -1981,7 +2766,10 @@ impl eframe::App for Desk {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.add_enabled_ui(
-                    self.pending.is_none() && self.running.is_none() && self.draft.is_none(),
+                    self.pending.is_none()
+                        && self.exec_task.is_none()
+                        && self.draft.is_none()
+                        && self.pair_draft.is_none(),
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("sidebar-scroll")
@@ -2017,19 +2805,12 @@ impl eframe::App for Desk {
                         self.shell_ui(ui, time);
                         return;
                     }
-                    if self.running.is_some() {
-                        appearance::activity(
-                            ui,
-                            time,
-                            l.t(
-                                "正在通过 SSH 执行已确认的命令… 如有密码 / OTP 弹窗请完成验证",
-                                "Running the confirmed command over SSH… Complete any password / OTP prompt",
-                            ),
-                        );
-                        return;
-                    }
                     if self.pending.is_some() {
                         self.confirm_ui(ui, ctx);
+                        return;
+                    }
+                    if self.pair_draft.is_some() {
+                        self.pair_editor_ui(ui);
                         return;
                     }
                     if self.draft.is_some() {
@@ -2043,6 +2824,10 @@ impl eframe::App for Desk {
                 }
             });
 
+        if self.exec_task.is_some() {
+            // Poll shell output/timeouts while a confirmed command is running.
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
         if self.prefs.motion && ctx.input(|i| i.focused) {
             // Keep the ambient hero animations running at a calm ~30 fps.
             ctx.request_repaint_after(std::time::Duration::from_millis(33));

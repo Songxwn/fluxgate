@@ -1,9 +1,11 @@
 use crate::rules::{self, Rule};
 
 pub const MAX_CHANGES: usize = 200;
-/// The generated script travels as one OpenSSH argument; Windows caps a process command
-/// line at 32767 UTF-16 units. Keep a generous margin so even multi-byte comments fit.
+/// Commands are injected into an interactive terminal through a heredoc. Terminals are in
+/// canonical mode, so a single input line must stay well below MAX_CANON (4096 bytes).
+/// The total script cap keeps one batch from flooding the terminal.
 pub const MAX_SCRIPT_BYTES: usize = 24_000;
+pub const MAX_COMMAND_LINE_BYTES: usize = 3500;
 
 /// A rule staged for the next confirmed batch. Nothing is executed until the
 /// whole batch is reviewed and the user presses Confirm.
@@ -98,12 +100,16 @@ impl Batch {
         })
     }
 
-    fn ensure_room(&self) -> Result<(), String> {
-        if self.changes.len() >= MAX_CHANGES {
+    fn ensure_room_for(&self, count: usize) -> Result<(), String> {
+        if self.changes.len() + count > MAX_CHANGES {
             Err(format!("待应用变更已达上限（{MAX_CHANGES} 项），请先应用或清空队列"))
         } else {
             Ok(())
         }
+    }
+
+    fn ensure_room(&self) -> Result<(), String> {
+        self.ensure_room_for(1)
     }
 
     pub fn queue_new(&mut self, mut rule: Rule) -> Result<(), String> {
@@ -168,6 +174,129 @@ impl Batch {
         Ok(true)
     }
 
+    /// Stages both rules of a DNAT/SNAT pair together. Either both enter the queue or
+    /// neither does (queue capacity and both rule specs are validated first).
+    pub fn queue_pair(&mut self, mut dnat: Rule, mut snat: Rule) -> Result<(), String> {
+        self.ensure_room_for(2)?;
+        dnat.number = 0;
+        snat.number = 0;
+        dnat.action("nat", false)?;
+        snat.action("nat", false)?;
+        self.changes.push(Change::Add(dnat));
+        self.changes.push(Change::Add(snat));
+        Ok(())
+    }
+
+    fn put_replace(&mut self, original: Rule, updated: Rule) {
+        if let Some(pos) = self.replace_index(&original) {
+            self.changes[pos] = Change::Replace { original, updated };
+            return;
+        }
+        if let Some(pos) = self.delete_index(&original) {
+            self.changes.remove(pos);
+        }
+        self.changes.push(Change::Replace { original, updated });
+    }
+
+    /// Removes a pending replacement (or a pending deletion) for one rule.
+    fn clear_change_for(&mut self, original: &Rule) {
+        if let Some(pos) = self.replace_index(original) {
+            self.changes.remove(pos);
+            return;
+        }
+        if let Some(pos) = self.delete_index(original) {
+            self.changes.remove(pos);
+        }
+    }
+
+    /// Stages an edit for both rules of a pair atomically. Returns whether each rule
+    /// actually changed; unchanged rules have any pending edit/deletion removed.
+    pub fn queue_pair_edit(
+        &mut self,
+        original_dnat: Rule,
+        mut updated_dnat: Rule,
+        original_snat: Rule,
+        mut updated_snat: Rule,
+    ) -> Result<(bool, bool), String> {
+        let mut candidate = |original: &Rule, updated: &mut Rule| -> Result<bool, String> {
+            if original.number == 0 {
+                return Err("只能修改已从服务器读取的规则".into());
+            }
+            if updated.chain != original.chain {
+                return Err("修改规则时不能更换链".into());
+            }
+            updated.number = original.number;
+            let after = updated.action("nat", false)?;
+            let before = original.action("nat", false)?;
+            Ok(after == before)
+        };
+        let same_dnat = candidate(&original_dnat, &mut updated_dnat)?;
+        let same_snat = candidate(&original_snat, &mut updated_snat)?;
+        let mut needed = 0usize;
+        for (original, same) in [(&original_dnat, same_dnat), (&original_snat, same_snat)] {
+            if !same
+                && self.replace_index(original).is_none()
+                && self.delete_index(original).is_none()
+            {
+                needed += 1;
+            }
+        }
+        self.ensure_room_for(needed)?;
+
+        let changed_dnat = if same_dnat {
+            self.clear_change_for(&original_dnat);
+            false
+        } else {
+            self.put_replace(original_dnat, updated_dnat);
+            true
+        };
+        let changed_snat = if same_snat {
+            self.clear_change_for(&original_snat);
+            false
+        } else {
+            self.put_replace(original_snat, updated_snat);
+            true
+        };
+        Ok((changed_dnat, changed_snat))
+    }
+
+    /// Stages both rules for deletion, or cancels the deletion when both are already
+    /// staged. A pending replacement for either rule is superseded by the deletion.
+    pub fn toggle_pair_delete(&mut self, dnat: &Rule, snat: &Rule) -> Result<bool, String> {
+        if dnat.number == 0 || snat.number == 0 {
+            return Err("只能删除已从服务器读取的规则".into());
+        }
+        dnat.action("nat", true)?;
+        snat.action("nat", true)?;
+        let dnat_deleted = self.delete_index(dnat).is_some();
+        let snat_deleted = self.delete_index(snat).is_some();
+        if dnat_deleted && snat_deleted {
+            self.clear_change_for(dnat);
+            self.clear_change_for(snat);
+            return Ok(false);
+        }
+        let mut needed = 0usize;
+        for (rule, deleted) in [(dnat, dnat_deleted), (snat, snat_deleted)] {
+            if !deleted
+                && self.delete_index(rule).is_none()
+                && self.replace_index(rule).is_none()
+            {
+                needed += 1;
+            }
+        }
+        self.ensure_room_for(needed)?;
+        for rule in [dnat, snat] {
+            if self.delete_index(rule).is_some() {
+                continue;
+            }
+            if let Some(pos) = self.replace_index(rule) {
+                self.changes.remove(pos);
+            }
+            self.changes.push(Change::Delete(rule.clone()));
+        }
+        Ok(true)
+    }
+
     /// Loads a staged addition back into the editor, removing it from the queue.
     pub fn take_add(&mut self, index: usize) -> Option<Rule> {
         match self.changes.get(index) {
@@ -223,6 +352,15 @@ impl Batch {
         if commands.is_empty() {
             return Err("没有待应用的变更".into());
         }
+        if let Some(line) = commands
+            .iter()
+            .find(|line| line.len() > MAX_COMMAND_LINE_BYTES)
+        {
+            return Err(format!(
+                "单条规则命令过长（{} 字节，上限 {MAX_COMMAND_LINE_BYTES} 字节），请缩短备注或参数。",
+                line.len()
+            ));
+        }
         let script = rules::guarded(table, snapshot, &commands.join("\n"));
         if script.len() > MAX_SCRIPT_BYTES {
             return Err(format!(
@@ -237,6 +375,21 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pairs::{build_pair, PairForm};
+
+    const PAIR_EXAMPLE: &str = "-P PREROUTING ACCEPT\n-P POSTROUTING ACCEPT\n\
+-A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307\n\
+-A POSTROUTING -s 103.236.56.202/32 -d 172.29.10.246/32 -p tcp -m tcp --dport 2307 -j SNAT --to-source 192.168.252.114\n";
+
+    fn pair_originals() -> (Rule, Rule) {
+        let rows = rules::parse(PAIR_EXAMPLE).unwrap().1;
+        (rows[0].clone(), rows[1].clone())
+    }
+
+    fn pair_form() -> PairForm {
+        let (dnat, snat) = pair_originals();
+        PairForm::from_rules(&dnat, &snat)
+    }
 
     fn rows() -> Vec<Rule> {
         let (_, rows) = rules::parse(
@@ -255,6 +408,119 @@ mod tests {
         rule.to = "203.0.113.9".into();
         rule.comment = "office uplink".into();
         rule
+    }
+
+    #[test]
+    fn pair_creation_stages_dnat_then_snat_atomically() {
+        let (dnat, snat) = build_pair(&pair_form()).unwrap();
+        let mut batch = Batch::default();
+        batch.queue_pair(dnat.clone(), snat.clone()).unwrap();
+        assert_eq!(batch.add_count(), 2);
+        let commands = batch.commands("nat").unwrap();
+        assert_eq!(commands.len(), 2);
+        assert!(commands[0].starts_with("iptables -t nat -A PREROUTING -p tcp -s 103.236.56.202/32 -d 122.9.62.176/32"));
+        assert!(commands[0].contains("-j DNAT --to-destination 172.29.10.246:2307"));
+        assert!(commands[1].starts_with("iptables -t nat -A POSTROUTING -p tcp -s 103.236.56.202/32 -d 172.29.10.246/32"));
+        assert!(commands[1].contains("-j SNAT --to-source 192.168.252.114"));
+        // A pair never enters the queue half-way when only one slot is left.
+        let mut full = Batch::default();
+        for i in 0..MAX_CHANGES - 1 {
+            let mut rule = snat_filler(i);
+            rule.to = format!("203.0.113.{}", (i % 250) + 1);
+            full.queue_new(rule).unwrap();
+        }
+        assert!(full.queue_pair(dnat, snat).is_err());
+        assert_eq!(full.len(), MAX_CHANGES - 1);
+        assert_eq!(full.add_count(), MAX_CHANGES - 1);
+    }
+
+    fn snat_filler(index: usize) -> Rule {
+        let mut rule = Rule::new("SNAT");
+        rule.to = "203.0.113.1".into();
+        rule.comment = format!("fill-{index}");
+        rule
+    }
+
+    #[test]
+    fn pair_edit_replaces_both_rules_and_reverting_is_a_noop() {
+        let (orig_dnat, orig_snat) = pair_originals();
+        let mut form = pair_form();
+        form.ext_port = "51002".into();
+        form.int_port = "2308".into();
+        form.snat_to = "192.168.252.115".into();
+        let (new_dnat, new_snat) = build_pair(&form).unwrap();
+        let mut batch = Batch::default();
+        let changed = batch
+            .queue_pair_edit(orig_dnat.clone(), new_dnat, orig_snat.clone(), new_snat)
+            .unwrap();
+        assert_eq!(changed, (true, true));
+        assert_eq!(batch.replace_count(), 2);
+        let commands = batch.commands("nat").unwrap();
+        assert_eq!(commands.len(), 2);
+        assert!(commands[0].starts_with("iptables -t nat -R PREROUTING 1 "));
+        assert!(commands[0].contains("--dport 51002"));
+        assert!(commands[0].contains("--to-destination 172.29.10.246:2308"));
+        assert!(commands[1].starts_with("iptables -t nat -R POSTROUTING 1 "));
+        assert!(commands[1].contains("--dport 2308"));
+        assert!(commands[1].contains("--to-source 192.168.252.115"));
+        // Applying the original values removes both staged replacements.
+        let (same_dnat, same_snat) = build_pair(&pair_form()).unwrap();
+        let changed = batch
+            .queue_pair_edit(orig_dnat.clone(), same_dnat, orig_snat.clone(), same_snat)
+            .unwrap();
+        assert_eq!(changed, (false, false));
+        assert!(batch.is_empty());
+        // Editing the pair again and then staging a pair deletion: deletion supersedes both edits.
+        let (new_dnat, new_snat) = build_pair(&form).unwrap();
+        batch
+            .queue_pair_edit(orig_dnat.clone(), new_dnat, orig_snat.clone(), new_snat)
+            .unwrap();
+        assert!(batch.toggle_pair_delete(&orig_dnat, &orig_snat).unwrap());
+        assert_eq!(batch.replace_count(), 0);
+        assert_eq!(batch.delete_count(), 2);
+        let commands = batch.commands("nat").unwrap();
+        assert!(commands[0].starts_with("iptables -t nat -D PREROUTING -p tcp -s 103.236.56.202/32"));
+        assert!(commands[0].contains("--to-destination 172.29.10.246:2307"));
+        assert!(commands[1].starts_with("iptables -t nat -D POSTROUTING -p tcp -s 103.236.56.202/32"));
+        assert!(commands[1].contains("--to-source 192.168.252.114"));
+        // Deleting the pair again cancels both deletions.
+        assert!(!batch.toggle_pair_delete(&orig_dnat, &orig_snat).unwrap());
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn pair_edit_can_change_only_the_snat_side() {
+        let (orig_dnat, orig_snat) = pair_originals();
+        let mut form = pair_form();
+        form.snat_to = "192.168.252.200".into();
+        let (new_dnat, new_snat) = build_pair(&form).unwrap();
+        let mut batch = Batch::default();
+        let changed = batch
+            .queue_pair_edit(orig_dnat, new_dnat, orig_snat, new_snat)
+            .unwrap();
+        assert_eq!(changed, (false, true));
+        assert_eq!(batch.replace_count(), 1);
+        let commands = batch.commands("nat").unwrap();
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].starts_with("iptables -t nat -R POSTROUTING 1 "));
+        assert!(commands[0].contains("--to-source 192.168.252.200"));
+    }
+
+    #[test]
+    fn overlong_single_command_lines_are_rejected() {
+        let mut batch = Batch::default();
+        let rule = Rule {
+            chain: "POSTROUTING".into(),
+            advanced: true,
+            spec: format!(
+                "-j SNAT --to-source 203.0.113.1 -m comment --comment {}",
+                "y".repeat(MAX_COMMAND_LINE_BYTES)
+            ),
+            ..Default::default()
+        };
+        batch.queue_new(rule).unwrap();
+        let error = batch.script("nat", "-P POSTROUTING ACCEPT\n").unwrap_err();
+        assert!(error.contains("单条规则命令过长"), "{error}");
     }
 
     #[test]
