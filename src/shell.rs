@@ -64,6 +64,9 @@ pub struct Shell {
     label: String,
     focus: bool,
     capture: Option<Capture>,
+    /// Short delay after the end marker so the remote prompt settles before the next command.
+    settle_until: Option<Instant>,
+    pending_outcome: Option<Result<ExecOutcome, String>>,
     exec_outcome: Option<Result<ExecOutcome, String>>,
 }
 
@@ -148,6 +151,8 @@ impl Shell {
             label: label.to_owned(),
             focus: true,
             capture: None,
+            settle_until: None,
+            pending_outcome: None,
             exec_outcome: None,
         })
     }
@@ -164,9 +169,9 @@ impl Shell {
         self.state == State::Running
     }
 
-    /// True while a confirmed workbench command is running in this shell.
+    /// True while a confirmed workbench command is running or settling in this shell.
     pub fn is_busy(&self) -> bool {
-        self.capture.is_some()
+        self.capture.is_some() || self.settle_until.is_some()
     }
 
     /// Returns the finished workbench command result exactly once.
@@ -189,7 +194,7 @@ impl Shell {
         if self.state != State::Running {
             return Err("交互 Shell 未连接或已结束，请重新连接并完成登录后再试。".into());
         }
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.settle_until.is_some() {
             return Err("交互 Shell 中已有命令正在执行，请等待完成。".into());
         }
         for line in script.lines() {
@@ -278,7 +283,25 @@ impl Shell {
         }
         if self.state != State::Running {
             if self.capture.take().is_some() && self.exec_outcome.is_none() {
+                self.pending_outcome = None;
+                self.settle_until = None;
                 self.exec_outcome = Some(Err("交互 Shell 已结束，命令未完成。".into()));
+            } else {
+                // A command that already produced its end marker keeps its real result.
+                self.finish_settle(true);
+            }
+        } else {
+            self.finish_settle(false);
+        }
+    }
+
+    fn finish_settle(&mut self, force: bool) {
+        if let Some(deadline) = self.settle_until {
+            if force || Instant::now() >= deadline {
+                self.settle_until = None;
+                if let Some(outcome) = self.pending_outcome.take() {
+                    self.exec_outcome = Some(outcome);
+                }
             }
         }
     }
@@ -289,9 +312,12 @@ impl Shell {
         }
         self.writer = None;
         self.master = None;
-        if self.capture.take().is_some() && self.exec_outcome.is_none() {
+        if self.capture.take().is_some() && self.pending_outcome.is_none() {
+            self.settle_until = None;
             self.exec_outcome = Some(Err("交互 Shell 已断开，命令未完成。".into()));
         }
+        // If the command already finished, deliver its real result even on disconnect.
+        self.finish_settle(true);
         if self.state == State::Running {
             self.state = State::Disconnected;
         }
@@ -343,7 +369,9 @@ impl Shell {
             }
             Action::Finish(outcome) => {
                 self.capture = None;
-                self.exec_outcome = Some(outcome);
+                // Let the remote prompt settle briefly so the next injection starts cleanly.
+                self.pending_outcome = Some(outcome);
+                self.settle_until = Some(Instant::now() + Duration::from_millis(160));
             }
             Action::Abort(message) => {
                 self.capture = None;
