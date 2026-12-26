@@ -218,7 +218,7 @@ impl Batch {
         original_snat: Rule,
         mut updated_snat: Rule,
     ) -> Result<(bool, bool), String> {
-        let mut candidate = |original: &Rule, updated: &mut Rule| -> Result<bool, String> {
+        let candidate = |original: &Rule, updated: &mut Rule| -> Result<bool, String> {
             if original.number == 0 {
                 return Err("只能修改已从服务器读取的规则".into());
             }

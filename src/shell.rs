@@ -521,7 +521,7 @@ impl Shell {
             rect,
             12,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if focused {
                     accent.gamma_multiply(0.75)
                 } else {

@@ -89,7 +89,7 @@ impl Preferences {
         };
         let pair = |light, dark| if self.dark { dark } else { light };
         let surface = pair(rgb(0xffffff), rgb(0x131d35));
-        let border = Stroke::new(1., pair(rgb(0xdbe3f1), rgb(0x2c3e60)));
+        let border = Stroke::new(1.0_f32, pair(rgb(0xdbe3f1), rgb(0x2c3e60)));
         let ink = pair(rgb(0x1f2d46), rgb(0xe4edff));
         v.window_fill = surface;
         v.panel_fill = surface;
