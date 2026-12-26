@@ -24,13 +24,6 @@ pub struct Connection {
     pub key: String,
 }
 
-/// A validated remote command that is always executed inside the interactive shell
-/// session. It carries no local SSH invocation: the only SSH transport is the PTY shell.
-pub struct Request {
-    command: String,
-    script: String,
-}
-
 fn valid_component(s: &str, extra: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
