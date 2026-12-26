@@ -1,6 +1,6 @@
 ﻿[package]
 name = "fluxgate"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "SSH x iptables NAT command deck with batch editing, guarded sudo execution and an embedded shell"
 license = "MIT"
@@ -10,12 +10,10 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 portable-pty = "0.8"
 vt100 = "0.15"
 shell-words = "1.1"
-sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
 tempfile = "3"
-getrandom = "0.3"
 
 [profile.release]
 strip = true

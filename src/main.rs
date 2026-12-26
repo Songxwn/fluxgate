@@ -31,13 +31,12 @@ mod tests {
         .unwrap();
         desk.chains = chains;
         desk.rows = rows;
-        desk.snapshot = "-P PREROUTING ACCEPT\n".into();
         desk.loaded = true;
         desk
     }
 
     #[test]
-    fn staged_edits_build_a_single_guarded_sudo_request() {
+    fn staged_edits_build_direct_sudo_commands() {
         let mut desk = loaded_desk();
         desk.conn.host = "example.org".into();
         desk.conn.user = "ops".into();
@@ -46,14 +45,17 @@ mod tests {
         edited.to = "10.0.0.3:9443".into();
         assert!(desk.batch.queue_edit(desk.rows[0].clone(), edited).unwrap());
         assert!(desk.batch.toggle_delete(&desk.rows[1]).unwrap());
-        let script = desk.batch.script("nat", &desk.snapshot).unwrap();
-        let request = desk.conn.request(script).unwrap();
+        let commands = desk.batch.sudo_commands("nat").unwrap();
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().all(|c| c.starts_with("sudo iptables -t nat ")));
+        let request = desk.conn.request(commands).unwrap();
         assert_eq!(request.preview().lines().count(), 2);
-        assert!(request.preview().contains("-R PREROUTING 1 "));
-        assert!(request.preview().contains("-D POSTROUTING -s 10.0.0.0/24 -o eth0 -j SNAT"));
+        assert!(request.preview().contains("sudo iptables -t nat -R PREROUTING 1 "));
+        assert!(request.preview().contains("sudo iptables -t nat -D POSTROUTING -s 10.0.0.0/24 -o eth0 -j SNAT"));
         assert!(request.preview().contains("--to-source 198.51.100.10"));
-        assert!(request.command().starts_with("sudo -n /bin/sh -ec "));
-        assert!(request.full_preview().contains("sha256sum"));
+        for forbidden in ["sudo -n", "/bin/sh", "<<", "sha256sum", "printf", "stty"] {
+            assert!(!request.command().contains(forbidden), "{forbidden}");
+        }
         // Staging alone never produces an executable request until the user confirms.
         assert!(desk.pending.is_none());
     }
@@ -104,7 +106,6 @@ mod tests {
         let (chains, rows) = rules::parse(sample).unwrap();
         desk.chains = chains;
         desk.rows = rows;
-        desk.snapshot = sample.into();
         desk.loaded = true;
         assert_eq!(find_pairs(&desk.rows), vec![(0, 1)]);
         desk.prefs.apply(&ctx);
@@ -168,7 +169,6 @@ mod tests {
         desk.pair_draft = None;
         desk.conn.host = "203.0.113.10".into();
         desk.conn.user = "ops".into();
-        desk.snapshot = "-P PREROUTING ACCEPT\n".into();
         desk.loaded = true;
         desk.stale = false;
         // Only a preview is prepared; nothing is executed until confirmation.
@@ -177,8 +177,9 @@ mod tests {
         assert_eq!(*task, Task::Write);
         let preview = request.preview();
         assert_eq!(preview.lines().count(), 2);
-        assert!(preview.lines().next().unwrap().contains("-A PREROUTING"));
-        assert!(preview.lines().nth(1).unwrap().contains("-A POSTROUTING"));
+        assert!(preview.lines().next().unwrap().starts_with("sudo iptables -t nat -A PREROUTING"));
+        assert!(preview.lines().nth(1).unwrap().starts_with("sudo iptables -t nat -A POSTROUTING"));
+        assert!(preview.lines().all(|line| line.starts_with("sudo iptables ")));
         // Prepare opened the confirmation page in the Rules workspace.
         assert_eq!(desk.workspace, 0);
         // No shell is running, so confirming drops the pending request with a clear message.
@@ -294,9 +295,7 @@ struct Desk {
     conn: Connection,
     table: &'static str,
     workspace: usize,
-    detected: Option<System>,
     system: Option<System>,
-    snapshot: String,
     chains: Vec<String>,
     rows: Vec<Rule>,
     search: String,
@@ -311,7 +310,6 @@ struct Desk {
     /// The confirmed command currently running inside the interactive shell session.
     exec_task: Option<Task>,
     status: String,
-    show_full: bool,
     loaded: bool,
     stale: bool,
     failed: bool,
@@ -338,9 +336,7 @@ impl Desk {
             },
             table: "nat",
             workspace: 0,
-            detected: None,
             system: None,
-            snapshot: String::new(),
             chains: Vec::new(),
             rows: Vec::new(),
             search: String::new(),
@@ -354,7 +350,6 @@ impl Desk {
             pending: None,
             exec_task: None,
             status,
-            show_full: false,
             loaded: false,
             stale: false,
             failed: false,
@@ -472,10 +467,8 @@ impl Desk {
 
     fn clear_rules(&mut self) {
         self.system = None;
-        self.detected = None;
         self.loaded = false;
         self.stale = false;
-        self.snapshot.clear();
         self.chains.clear();
         self.rows.clear();
         self.draft = None;
@@ -487,8 +480,8 @@ impl Desk {
         self.filter_target = 0;
     }
 
-    fn prepare(&mut self, task: Task, cmd: String) {
-        match self.conn.request(cmd) {
+    fn prepare(&mut self, task: Task, commands: Vec<String>) {
+        match self.conn.request(commands) {
             Ok(req) => {
                 self.pending = Some((task, req));
                 self.error.clear();
@@ -536,12 +529,12 @@ impl Desk {
     }
 
     fn prepare_read(&mut self) {
-        self.prepare(Task::Read, rules::read(self.table));
+        self.prepare(Task::Read, vec![rules::read(self.table)]);
     }
 
     fn prepare_save(&mut self) {
         if let Some(system) = self.system {
-            self.prepare(Task::Save, system.save());
+            self.prepare(Task::Save, vec![system.save_command()]);
         }
     }
 
@@ -551,13 +544,13 @@ impl Desk {
             self.failed = true;
             return;
         }
-        if self.stale || self.snapshot.is_empty() {
+        if self.stale || !self.loaded {
             self.status = "规则已过期，请先刷新并核对后再应用。".into();
             self.failed = true;
             return;
         }
-        match self.batch.script(self.table, &self.snapshot) {
-            Ok(script) => self.prepare(Task::Write, script),
+        match self.batch.sudo_commands(self.table) {
+            Ok(commands) => self.prepare(Task::Write, commands),
             Err(e) => {
                 self.failed = true;
                 self.status = e.clone();
@@ -583,7 +576,7 @@ impl Desk {
             return;
         }
         let result = match self.terminal.as_mut() {
-            Some(shell) => shell.execute(request.script()),
+            Some(shell) => shell.execute_commands(request.commands()),
             None => Err("交互 Shell 未连接，请先点击「连接 SSH」并完成登录后再试。".into()),
         };
         match result {
@@ -595,8 +588,8 @@ impl Desk {
                 self.status = self
                     .prefs
                     .t(
-                        "正在交互 Shell 窗口中执行已确认的命令…",
-                        "Running the confirmed command in the interactive Shell…",
+                        "正在交互 Shell 中直接输入已确认的命令… 如出现 sudo 密码提示，请在终端中输入。",
+                        "Typing the confirmed commands directly into the interactive Shell… If sudo asks for a password, type it in the terminal.",
                     )
                     .into();
                 ctx.request_repaint();
@@ -611,15 +604,7 @@ impl Desk {
     /// Turns a finished shell execution into the same result shape the rule parser expects.
     fn finish_shell(&mut self, task: Task, outcome: Result<ExecOutcome, String>) {
         let decoded = match outcome {
-            Ok(out) if out.exit_code == 0 => Ok((out.output, String::new())),
-            Ok(out) => {
-                let text = out.output.trim();
-                Err(if text.is_empty() {
-                    format!("SSH / 远端命令失败 (exit {})", out.exit_code)
-                } else {
-                    format!("SSH / 远端命令失败 (exit {})\n{text}", out.exit_code)
-                })
-            }
+            Ok(out) => Ok((out.output, String::new())),
             Err(e) => Err(e),
         };
         let success = decoded.is_ok();
@@ -638,14 +623,11 @@ impl Desk {
             Task::Read => match output {
                 Ok((stdout, _stderr)) => {
                     let normalized = stdout.replace("\r\n", "\n");
-                    let parsed = rules::split_read(&normalized).and_then(|(system, snapshot)| {
-                        let (chains, rows) = rules::parse(snapshot)?;
-                        Ok((system, snapshot.to_owned(), chains, rows))
-                    });
+                    let parsed = rules::parse_s_output(&normalized);
                     let previous_chain_filter = self.filter_chain.clone();
                     self.clear_rules();
                     match parsed {
-                        Ok((system, snapshot, chains, rows)) => {
+                        Ok((chains, rows)) => {
                             let count = rows.len();
                             let chain_count = chains.len();
                             if !previous_chain_filter.is_empty()
@@ -653,13 +635,8 @@ impl Desk {
                             {
                                 self.filter_chain = previous_chain_filter;
                             }
-                            if let Some(system) = system {
-                                self.system = Some(system);
-                            }
-                            self.detected = system;
                             self.chains = chains;
                             self.rows = rows;
-                            self.snapshot = snapshot;
                             self.loaded = true;
                             self.failed = false;
                             self.error.clear();
@@ -864,7 +841,7 @@ impl Desk {
             self.failed = false;
             self.status = "规则表已切换，请读取该表的规则。".into();
         }
-        let reload = if self.snapshot.is_empty() {
+        let reload = if !self.loaded {
             l.t("读取规则", "Load rules")
         } else {
             l.t("刷新规则", "Refresh rules")
@@ -881,8 +858,8 @@ impl Desk {
                         .fill(rgb(0x3d6df2)),
                 )
                 .on_hover_text(l.t(
-                    "读取远端规则，执行前确认 sudo 命令。",
-                    "Load remote rules after confirming the sudo command.",
+                    "读取远端规则：在交互 Shell 中直接输入 sudo iptables -t <表> -S，确认后执行。",
+                    "Load remote rules by typing sudo iptables -t <table> -S directly into the interactive Shell after confirmation.",
                 ))
                 .clicked()
             {
@@ -925,23 +902,17 @@ impl Desk {
         }
         ui.separator();
         ui.strong(l.t("持久化 · 全部 IPv4 表", "Persistence · all IPv4 tables"));
-        if let Some(system) = self.detected {
-            ui.colored_label(
-                accent(ui),
-                format!("{} · {}", l.t("自动识别", "Detected"), system.label()),
-            );
-        } else if self.snapshot.is_empty() {
-            ui.weak(l.t("读取规则时自动识别系统", "The OS is detected when rules are loaded"));
-        } else {
-            ui.label(l.t("未知系统，请选择保存格式", "Unknown OS. Choose a save format:"));
-            for system in [System::Debian, System::CentOS] {
-                ui.radio_value(&mut self.system, Some(system), system.label());
-            }
+        ui.weak(l.t(
+            "选择服务器系统格式；保存时会直接输入 sudo iptables-save 命令。",
+            "Choose the server's OS format; saving types a direct sudo iptables-save command.",
+        ));
+        for system in [System::Debian, System::CentOS] {
+            ui.radio_value(&mut self.system, Some(system), system.label());
         }
         if let Some(system) = self.system {
             ui.monospace(system.path());
         }
-        let can_save = self.system.is_some() && !self.snapshot.is_empty();
+        let can_save = self.system.is_some() && self.loaded;
         if ui
             .add_enabled(
                 can_save,
@@ -949,8 +920,8 @@ impl Desk {
                     .min_size(egui::vec2(ui.available_width(), 34.)),
             )
             .on_hover_text(l.t(
-                "通过 iptables-save 写入系统规则文件；命令在交互 Shell 内执行，执行前需要确认。",
-                "Writes all IPv4 tables with iptables-save inside the interactive Shell after confirmation.",
+                "在交互 Shell 中直接输入 sudo iptables-save | sudo tee <路径> > /dev/null，执行前需要确认；如 sudo 要求密码请在终端输入。",
+                "Types sudo iptables-save | sudo tee <path> > /dev/null directly into the interactive Shell after confirmation. Enter the sudo password in the terminal if asked.",
             ))
             .clicked()
         {
@@ -961,8 +932,8 @@ impl Desk {
         }
         ui.separator();
         ui.weak(l.t(
-            "OpenSSH · sudo -n · 所有命令在交互 Shell 内执行",
-            "OpenSSH · sudo -n · every command runs inside the interactive Shell",
+            "OpenSSH · 直接输入 sudo 命令 · 所有命令在交互 Shell 内执行",
+            "OpenSSH · direct sudo commands · everything runs inside the interactive Shell",
         ));
     }
 
@@ -1018,7 +989,6 @@ impl Desk {
             shell.pump();
         }
         let running = self.terminal.as_ref().map(|s| s.is_running()).unwrap_or(false);
-        let busy = self.terminal.as_ref().map(|s| s.is_busy()).unwrap_or(false);
         let mut start = false;
         let mut close = false;
         let mut disconnect = false;
@@ -1032,14 +1002,7 @@ impl Desk {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if running {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(l.t("断开终端", "Disconnect")))
-                        .on_disabled_hover_text(l.t(
-                            "已确认的命令正在执行，请等待完成",
-                            "A confirmed command is running; wait for it to finish",
-                        ))
-                        .clicked()
-                    {
+                    if ui.button(l.t("断开终端", "Disconnect")).clicked() {
                         disconnect = true;
                     }
                 } else if self.terminal.is_some() {
@@ -1065,14 +1028,14 @@ impl Desk {
                     shell::State::Running if shell.is_busy() => (
                         warn(ui),
                         l.t(
-                            "正在交互 Shell 中执行已确认的命令 · 输入已锁定，完成前请勿关闭窗口",
-                            "Running the confirmed command in this Shell · input locked until it finishes",
+                            "正在交互 Shell 中直接输入并执行命令… 如出现 sudo 密码提示，请在此终端中输入（右键可粘贴）",
+                            "Typing and running the confirmed commands in this Shell… If sudo asks for a password, type or right-click paste it here",
                         )
                         .to_owned(),
                     ),
                     shell::State::Running => (
                         accent(ui),
-                        l.t("会话进行中 · 点击终端后直接输入，滚轮回看历史", "Session live · click the terminal and type; wheel scrolls history").to_owned(),
+                        l.t("会话进行中 · 点击终端后直接输入，右键复制/粘贴，滚轮回看历史", "Session live · click and type, right-click to copy/paste, wheel scrolls history").to_owned(),
                     ),
                     shell::State::Exited(code) => (
                         warn(ui),
@@ -1089,7 +1052,7 @@ impl Desk {
                 ui.colored_label(ui.visuals().weak_text_color(), status_text);
             });
             ui.add_space(4.);
-            shell.show(ui, time, l.motion);
+            shell.show(ui, time, l.motion, l);
         } else {
             let avail = ui.available_height();
             ui.add_space((avail * 0.10).clamp(4.0, 70.0));
@@ -2456,7 +2419,6 @@ impl Desk {
         let l = self.prefs;
         let mut run = false;
         let mut back = false;
-        let mut show_full_value = self.show_full;
         {
             let Some((task, req)) = &self.pending else {
                 return;
@@ -2475,7 +2437,7 @@ impl Desk {
                 );
                 ui.add_space(4.);
                 badge(ui, &format!("{}@{}:{}", self.conn.user, self.conn.host, self.conn.port), accent(ui));
-                badge(ui, "sudo -n", warn(ui));
+                badge(ui, l.t("直接输入 sudo", "typed with sudo"), warn(ui));
             });
             ui.add_space(4.);
             egui::Frame::new()
@@ -2487,14 +2449,14 @@ impl Desk {
                     ui.colored_label(
                         accent(ui),
                         RichText::new(l.t(
-                            "▶ 在交互 Shell 窗口中执行 · 不会另开 SSH 连接",
-                            "▶ Runs inside the interactive Shell window · no separate SSH connection",
+                            "▶ 在交互 Shell 中直接输入 sudo 命令 · 不会另开 SSH 连接",
+                            "▶ The sudo commands are typed directly into the interactive Shell · no separate SSH connection",
                         ))
                         .strong(),
                     );
                     ui.label(l.t(
-                        "确认后将切到「交互 Shell」，把命令注入当前已登录的会话。请确保已完成登录（含密码 / OTP / 堡垒机资产选择），并停在目标 Linux 主机的 Shell 提示符。",
-                        "After confirming, the window switches to the interactive Shell and injects the command into the logged-in session. Make sure login (password / OTP / bastion asset selection) is complete and the target Linux host is showing its shell prompt.",
+                        "确认后将切到「交互 Shell」，像手工输入一样逐行输入下面的 sudo iptables 命令（没有包装脚本或标记命令）。请先完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的提示符；如 sudo 要求密码，直接在终端中输入。",
+                        "After confirming, the window switches to the interactive Shell and types the sudo iptables lines below one by one, as a user would (no wrapper script or marker commands). Log in first (including OTP / bastion asset selection) and wait for the target host prompt. If sudo asks for a password, type it directly in the terminal.",
                     ));
                 });
             ui.add_space(4.);
@@ -2502,8 +2464,8 @@ impl Desk {
             match task {
                 Task::Read => {
                     ui.label(l.t(
-                        "识别远端系统并读取当前规则表，不修改服务器。",
-                        "Detect the remote OS and read the current table. Nothing is changed.",
+                        "直接输入 sudo iptables -t <表> -S 读取当前规则表，不修改服务器；如 sudo 要求密码请在终端输入。",
+                        "Types sudo iptables -t <table> -S to read the current table without changing anything. Enter the sudo password in the terminal if asked.",
                     ));
                     if !self.batch.is_empty() {
                         egui::Frame::new()
@@ -2522,8 +2484,8 @@ impl Desk {
                 }
                 Task::Save => {
                     ui.label(l.t(
-                        "将当前运行中的全部 IPv4 表通过 iptables-save 写入系统持久化文件，重启后仍生效。不会清空规则。",
-                        "Writes all live IPv4 tables to the system persistence file via iptables-save, so they survive reboot. Nothing is flushed.",
+                        "直接输入 sudo iptables-save 命令，把运行中的全部 IPv4 表写入系统持久化文件；不会清空规则。如 sudo 要求密码请在终端输入。",
+                        "Types a direct sudo iptables-save command to write all live IPv4 tables to the system persistence file. Nothing is flushed. Enter the sudo password in the terminal if asked.",
                     ));
                     if let Some(system) = self.system {
                         ui.add_space(2.);
@@ -2536,9 +2498,9 @@ impl Desk {
                 }
                 Task::Write => {
                     ui.label(if l.english {
-                        format!("{} staged change(s) will run as one guarded sudo script. If the live table differs from the snapshot, the whole batch aborts before touching any rule.", batch_len)
+                        format!("{} sudo iptables command(s) will be typed directly into the interactive Shell, one line at a time. If sudo asks for a password, type it in the terminal; the remaining commands wait for the prompt. Execution stops if sudo or iptables reports an error.", batch_len)
                     } else {
-                        format!("{batch_len} 项变更将作为一个受快照保护的 sudo 脚本执行；若远端当前表与读取快照不一致，整批在修改任何规则前中止。")
+                        format!("{batch_len} 条 sudo iptables 命令将逐行直接输入交互 Shell；如 sudo 要求密码，请在终端中输入，之后的命令会等待提示符再继续。若 sudo 或 iptables 报错，将停止执行剩余命令。")
                     });
                     ui.add_space(4.);
         let diff_height = (self
@@ -2600,26 +2562,15 @@ impl Desk {
             }
 
             ui.add_space(4.);
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    if l.dark { rgb(0x8fa8c8) } else { rgb(0x5b6b82) },
-                    l.t(
-                        "只列出将在服务器上以 sudo 执行的 iptables 命令：",
-                        "Only the iptables commands run on the server under sudo:",
-                    ),
-                );
-                ui.checkbox(&mut show_full_value, l.t("显示完整脚本", "Show full script"))
-                    .on_hover_text(l.t(
-                        "包含系统识别、快照校验和文件写入等辅助步骤",
-                        "Includes OS detection, snapshot checks and file writes",
-                    ));
-            });
-            let shown = if show_full_value {
-                req.full_preview().to_owned()
-            } else {
-                req.preview()
-            };
-            let preview_height = (ui.available_height() - 128.0).clamp(80.0, 260.0);
+            ui.colored_label(
+                if l.dark { rgb(0x8fa8c8) } else { rgb(0x5b6b82) },
+                l.t(
+                    "将在交互 Shell 中逐行直接输入以下 sudo 命令（不会执行任何其他包装命令）：",
+                    "These direct sudo commands are typed into the interactive Shell, one line at a time (no wrapper commands):",
+                ),
+            );
+            let shown = req.preview();
+            let preview_height = (ui.available_height() - 110.0).clamp(80.0, 300.0);
             egui::Frame::new()
                 .fill(rgb(0x081120))
                 .stroke(Stroke::new(1.0_f32, with_alpha(rgb(0x8be9ff), 0.22)))
@@ -2629,19 +2580,19 @@ impl Desk {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.colored_label(rgb(0x79ead5), format!("{}:{}", self.conn.host, self.conn.port));
-                        ui.colored_label(rgb(0xffd479), "sudo -n");
+                        ui.colored_label(rgb(0xffd479), l.t("直接输入", "typed"));
                         if task == Task::Write {
                             ui.colored_label(rgb(0xc2a8ff), format!("batch · {batch_len}"));
                         }
                         if ui
-                            .small_button(l.t("复制服务器命令", "Copy server command"))
+                            .small_button(l.t("复制命令", "Copy commands"))
                             .on_hover_text(l.t(
-                                "复制在服务器上执行的完整 sudo 命令",
-                                "Copy the exact sudo command sent to the server",
+                                "复制将直接输入交互 Shell 的全部 sudo 命令",
+                                "Copy the exact sudo commands typed into the interactive Shell",
                             ))
                             .clicked()
                         {
-                            ui.ctx().copy_text(req.command().to_owned());
+                            ui.ctx().copy_text(req.command());
                         }
                     });
                     ui.add_space(4.);
@@ -2668,7 +2619,6 @@ impl Desk {
                 }).clicked();
             });
         }
-        self.show_full = show_full_value;
         if run {
             self.start_pending(ctx);
         } else if back {

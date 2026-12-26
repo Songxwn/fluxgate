@@ -1,22 +1,8 @@
-use sha2::{Digest, Sha256};
 use std::{collections::HashMap, net::Ipv4Addr};
 
-// No timed -w: older CentOS iptables releases don't accept a numeric timeout.
-fn list(table: &str) -> String {
-    format!("iptables -t {table} -S")
-}
-
-const DETECT: &str = r#"os=unknown
-if [ -r /etc/os-release ]; then
-    id=$(sed -n 's/^ID=//p' /etc/os-release | tr -d "\"'")
-    case "$id" in
-        debian|ubuntu) os=debian ;;
-        centos|rhel|rocky|almalinux|ol) os=centos ;;
-    esac
-fi"#;
-
+/// The direct command typed into the interactive Shell to read one table.
 pub fn read(table: &str) -> String {
-    format!("{DETECT}\nprintf 'NAT-DESK:%s\\n' \"$os\"\n{}", list(table))
+    format!("sudo iptables -t {table} -S")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,46 +26,28 @@ impl System {
         }
     }
 
-    pub fn save(self) -> String {
-        let (id, dir) = match self {
-            Self::Debian => ("debian", "/etc/iptables"),
-            Self::CentOS => ("centos", "/etc/sysconfig"),
-        };
-        let path = self.path();
-        format!(
-            r#"{DETECT}
-case "$os" in {id}|unknown) ;; *) echo 'OS mismatch; reload rules' >&2; exit 2 ;; esac
-umask 077
-mkdir -p {dir}
-tmp=$(mktemp {path}.XXXXXX)
-trap 'rm -f "$tmp"' EXIT
-iptables-save > "$tmp"
-grep -q '^COMMIT$' "$tmp"
-mv -fT "$tmp" {path}
-trap - EXIT"#
-        )
+    /// Direct persistence command typed into the interactive Shell. sudo may prompt for a
+    /// password in the terminal; the second sudo reuses the cached credentials.
+    pub fn save_command(self) -> String {
+        format!("sudo iptables-save | sudo tee {} > /dev/null", self.path())
     }
 }
 
-pub fn split_read(text: &str) -> Result<(Option<System>, &str), String> {
-    let (header, rules) = text.split_once('\n').ok_or("未收到链信息")?;
-    let system = match header {
-        "FLUXGATE:debian" => Some(System::Debian),
-        "FLUXGATE:centos" => Some(System::CentOS),
-        "FLUXGATE:unknown" => None,
-        _ => return Err("输出不是 iptables -S 格式，请检查 SSH 横幅或远端输出".into()),
-    };
-    Ok((system, rules))
+/// Extracts the `iptables -S` lines from captured terminal output, ignoring any sudo
+/// password prompt, lecture text or other terminal noise, then parses them.
+pub fn parse_s_output(text: &str) -> Result<(Vec<String>, Vec<Rule>), String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            line.starts_with("-P ") || line.starts_with("-N ") || line.starts_with("-A ")
+        })
+        .collect();
+    if lines.is_empty() {
+        return Err("未收到链信息".into());
+    }
+    parse(&lines.join("\n"))
 }
-
-pub fn guarded(table: &str, snapshot: &str, action: &str) -> String {
-    let hash = format!(
-        "{:x}",
-        Sha256::digest(snapshot.trim_end_matches('\n').as_bytes())
-    );
-    format!("rules=$({}) || exit 1\nsum=$(printf '%s' \"$rules\" | sha256sum) || exit 1\n[ \"${{sum%% *}}\" = '{hash}' ] || {{ echo 'Rules changed; refresh first' >&2; exit 2; }}\n{action}", list(table))
-}
-
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Rule {
     pub chain: String,

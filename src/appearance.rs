@@ -833,4 +833,35 @@ const MESSAGES: &[(&str, &str)] = &[
         "Staged a paired DNAT + SNAT deletion.",
     ),
     ("已取消该项（成对删除）。", "Paired deletion removed from the queue."),
+    ("没有可执行的命令。", "There is no command to run."),
+    ("单条命令过长（", "Command line is too long ("),
+    (
+        "命令中包含换行或控制字符，无法在交互 Shell 中直接输入。",
+        "The command contains a line break or control character and cannot be typed directly into the interactive Shell.",
+    ),
+    (
+        "无法识别当前 Shell 提示符。请确认已完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的 Shell 提示符后再试。",
+        "Could not recognise the current Shell prompt. Finish logging in (including OTP / bastion asset selection) and wait for the target Linux host's Shell prompt, then try again.",
+    ),
+    ("命令执行失败：", "Command failed: "),
+    (
+        "交互 Shell 未连接或已结束，请重新连接并完成登录后再试。",
+        "The interactive Shell is not connected or has ended. Reconnect, complete login and try again.",
+    ),
+    (
+        "正在交互 Shell 中直接输入已确认的命令… 如出现 sudo 密码提示，请在终端中输入。",
+        "Typing the confirmed commands directly into the interactive Shell… If sudo asks for a password, type it in the terminal.",
+    ),
+    (
+        "在交互 Shell 中执行命令超时，已中止。",
+        "The command timed out in the interactive Shell and was interrupted.",
+    ),
+    (
+        "会话已载入，请点击「连接 SSH」完成登录。",
+        "Session loaded. Connect SSH and complete login.",
+    ),
+    (
+        "连接信息已变更，请点击「连接 SSH」重新登录后再读取规则。",
+        "Connection settings changed. Connect SSH again, complete login, then load the rules.",
+    ),
 ];

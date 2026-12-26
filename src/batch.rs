@@ -1,10 +1,8 @@
 use crate::rules::{self, Rule};
 
 pub const MAX_CHANGES: usize = 200;
-/// Commands are injected into an interactive terminal through a heredoc. Terminals are in
-/// canonical mode, so a single input line must stay well below MAX_CANON (4096 bytes).
-/// The total script cap keeps one batch from flooding the terminal.
-pub const MAX_SCRIPT_BYTES: usize = 24_000;
+/// Commands are typed directly into an interactive terminal. Terminals are in canonical
+/// mode, so one input line (including the `sudo ` prefix) must stay below MAX_CANON.
 pub const MAX_COMMAND_LINE_BYTES: usize = 3500;
 
 /// A rule staged for the next confirmed batch. Nothing is executed until the
@@ -345,30 +343,25 @@ impl Batch {
         Ok(commands)
     }
 
-    /// The complete guarded script. The snapshot guard aborts the whole script if the
-    /// live table no longer matches what the user reviewed.
-    pub fn script(&self, table: &str, snapshot: &str) -> Result<String, String> {
+    /// Direct `sudo iptables ...` command lines for the batch, in execution order. Each line
+    /// is typed into the interactive shell as-is (no wrapper, marker or `sudo -n`).
+    pub fn sudo_commands(&self, table: &str) -> Result<Vec<String>, String> {
         let commands = self.commands(table)?;
         if commands.is_empty() {
             return Err("没有待应用的变更".into());
         }
-        if let Some(line) = commands
-            .iter()
-            .find(|line| line.len() > MAX_COMMAND_LINE_BYTES)
-        {
-            return Err(format!(
-                "单条规则命令过长（{} 字节，上限 {MAX_COMMAND_LINE_BYTES} 字节），请缩短备注或参数。",
-                line.len()
-            ));
+        let mut result = Vec::with_capacity(commands.len());
+        for line in commands {
+            let command = format!("sudo {line}");
+            if command.len() > MAX_COMMAND_LINE_BYTES {
+                return Err(format!(
+                    "单条规则命令过长（{} 字节，上限 {MAX_COMMAND_LINE_BYTES} 字节），请缩短备注或参数。",
+                    command.len()
+                ));
+            }
+            result.push(command);
         }
-        let script = rules::guarded(table, snapshot, &commands.join("\n"));
-        if script.len() > MAX_SCRIPT_BYTES {
-            return Err(format!(
-                "待应用脚本过长（{} 字节，上限 {MAX_SCRIPT_BYTES} 字节），请分多批应用。",
-                script.len()
-            ));
-        }
-        Ok(script)
+        Ok(result)
     }
 }
 
@@ -519,7 +512,7 @@ mod tests {
             ..Default::default()
         };
         batch.queue_new(rule).unwrap();
-        let error = batch.script("nat", "-P POSTROUTING ACCEPT\n").unwrap_err();
+        let error = batch.sudo_commands("nat").unwrap_err();
         assert!(error.contains("单条规则命令过长"), "{error}");
     }
 
@@ -541,12 +534,13 @@ mod tests {
         assert!(commands[2].starts_with("iptables -t nat -A POSTROUTING "));
         assert!(commands[2].contains("--to-source 203.0.113.9"));
         assert!(commands[2].contains("office uplink"));
-        // Every generated command is shell-quoted and goes through sudo in the final script.
-        let script = batch.script("nat", "-P PREROUTING ACCEPT\n").unwrap();
-        assert!(script.contains("sha256sum"));
-        assert!(script.contains("Rules changed; refresh first"));
-        assert!(script.contains("\niptables -t nat -R POSTROUTING 1 "));
-        assert!(script.contains("\niptables -t nat -A POSTROUTING "));
+        // Every generated line is a direct `sudo iptables` command, no wrapper or markers.
+        let lines = batch.sudo_commands("nat").unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.starts_with("sudo iptables -t nat ")));
+        assert!(lines[0].starts_with("sudo iptables -t nat -R POSTROUTING 1 "));
+        assert!(lines[2].starts_with("sudo iptables -t nat -A POSTROUTING "));
+        assert!(lines.iter().all(|line| !line.contains("sudo -n")));
     }
 
     #[test]
@@ -653,7 +647,7 @@ mod tests {
     fn batch_limits_and_empty_errors_are_enforced() {
         let mut batch = Batch::default();
         assert!(batch.commands("nat").unwrap().is_empty());
-        assert!(batch.script("nat", "").is_err());
+        assert!(batch.sudo_commands("nat").is_err());
         for i in 0..MAX_CHANGES {
             let mut rule = snat();
             rule.to = format!("203.0.113.{}", (i % 250) + 1);
@@ -667,9 +661,8 @@ mod tests {
     }
 
     #[test]
-    fn oversized_scripts_are_rejected_before_they_can_overflow_the_command_line() {
+    fn large_batches_are_allowed_because_each_command_is_typed_separately() {
         let mut batch = Batch::default();
-        // A single advanced rule may carry a very long comment; each staged copy adds it again.
         let long_comment = "x".repeat(200);
         for _ in 0..MAX_CHANGES {
             let rule = Rule {
@@ -680,21 +673,10 @@ mod tests {
             };
             batch.queue_new(rule).unwrap();
         }
-        // Commands alone are valid, but the guarded script is over the transport budget.
-        assert!(batch.commands("nat").is_ok());
-        let error = batch.script("nat", "-P POSTROUTING ACCEPT\n").unwrap_err();
-        assert!(error.contains("待应用脚本过长"), "{error}");
-        // A small batch of the same rules still works.
-        let mut small = Batch::default();
-        small
-            .queue_new(Rule {
-                chain: "POSTROUTING".into(),
-                advanced: true,
-                spec: "-j SNAT --to-source 203.0.113.1".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(small.script("nat", "-P POSTROUTING ACCEPT\n").unwrap().len() < MAX_SCRIPT_BYTES);
+        let commands = batch.sudo_commands("nat").unwrap();
+        assert_eq!(commands.len(), MAX_CHANGES);
+        assert!(commands.iter().all(|c| c.starts_with("sudo iptables -t nat -A POSTROUTING")));
+        assert!(commands.iter().all(|c| c.len() <= MAX_COMMAND_LINE_BYTES));
     }
 
     #[test]

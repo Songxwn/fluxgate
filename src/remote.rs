@@ -112,46 +112,41 @@ impl Connection {
         Ok(args)
     }
 
-    /// Builds the remote script and its canonical `sudo -n` command. The script is not
-    /// launched by a new SSH process; it is injected into the active interactive shell.
-    pub fn request(&self, script: String) -> Result<Request, String> {
+    /// Validates and wraps direct command lines that will be typed into the interactive Shell.
+    pub fn request(&self, commands: Vec<String>) -> Result<Request, String> {
         self.validate()?;
-        // One privilege boundary covers pipelines, redirections and shell builtins too.
-        let script = format!("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n{script}");
-        let command = format!("sudo -n /bin/sh -ec {}", shell_words::quote(&script));
-        Ok(Request {
-            command,
-            script,
-        })
+        if commands.is_empty() {
+            return Err("没有可执行的命令".into());
+        }
+        for command in &commands {
+            if command.is_empty() || command.chars().any(char::is_control) {
+                return Err("命令中包含换行或控制字符，无法在交互 Shell 中直接输入。".into());
+            }
+        }
+        Ok(Request { commands })
     }
 }
 
+/// Direct shell command lines typed into the interactive SSH session, one at a time.
+/// There is no wrapper script, marker command or `sudo -n`: sudo can prompt for a password
+/// in the terminal like any normal interactive command.
+pub struct Request {
+    commands: Vec<String>,
+}
+
 impl Request {
-    pub fn command(&self) -> &str {
-        &self.command
+    pub fn commands(&self) -> &[String] {
+        &self.commands
     }
 
-    /// The exact shell script that is injected into the interactive shell on confirmation.
-    pub fn script(&self) -> &str {
-        &self.script
+    /// Copyable text of all direct commands, one per line.
+    pub fn command(&self) -> String {
+        self.commands.join("\n")
     }
 
-    /// Confirmation shows only the commands that touch iptables.
+    /// Confirmation shows exactly these direct sudo commands; nothing is hidden.
     pub fn preview(&self) -> String {
-        let lines: Vec<&str> = self
-            .script
-            .lines()
-            .filter(|line| line.trim_start().starts_with("iptables"))
-            .collect();
-        if lines.is_empty() {
-            self.script.clone()
-        } else {
-            lines.join("\n")
-        }
-    }
-
-    pub fn full_preview(&self) -> &str {
-        &self.script
+        self.command()
     }
 }
 
@@ -165,6 +160,10 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned()
+    }
+
+    fn direct() -> Vec<String> {
+        vec!["sudo iptables -t nat -S".to_string()]
     }
 
     #[test]
@@ -246,13 +245,13 @@ mod tests {
             },
         ] {
             assert!(bad.terminal_args().is_err());
-            assert!(bad.request("true".into()).is_err());
+            assert!(bad.request(direct()).is_err());
         }
         let mut pubkey = good.clone();
         pubkey.auth = Auth::Key;
         pubkey.key = format!("{}.pub", key_path());
         assert!(pubkey.terminal_args().is_err());
-        assert!(pubkey.request("true".into()).is_err());
+        assert!(pubkey.request(direct()).is_err());
         // A gateway with a custom SSH port (e.g. JumpServer on 2222) is just a direct login.
         let gateway = Connection {
             host: "jms.example.org".into(),
@@ -267,38 +266,29 @@ mod tests {
     }
 
     #[test]
-    fn request_builds_a_sudo_script_that_is_injected_into_the_shell() {
+    fn requests_are_direct_sudo_commands_without_wrappers() {
         let c = Connection {
             host: "example.org".into(),
             user: "ops".into(),
             port: "22".into(),
             ..Default::default()
         };
-        let script = rules::read("nat");
-        let req = c.request(script.clone()).unwrap();
-        assert!(req.command().starts_with("sudo -n /bin/sh -ec "));
-        assert!(req.script().starts_with("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"));
-        assert!(req.script().contains("iptables -t nat -S"));
-        assert!(req.preview().contains("iptables -t nat -S"));
-        assert!(!req.preview().contains("os="));
-        assert!(req.full_preview().contains("os="));
-        assert!(!req.full_preview().contains("ssh "));
-    }
-
-    #[test]
-    fn batch_preview_lists_only_iptables_commands() {
-        let c = Connection {
-            host: "example.org".into(),
-            user: "ops".into(),
-            port: "22".into(),
-            ..Default::default()
-        };
-        let actions = "iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j SNAT --to-source 192.0.2.1\niptables -t nat -D PREROUTING -p tcp --dport 80 -j DNAT --to-destination 10.0.0.2:8080";
-        let req = c
-            .request(rules::guarded("nat", "-P PREROUTING ACCEPT\n", actions))
-            .unwrap();
-        assert_eq!(req.preview(), actions);
-        assert!(req.full_preview().contains("sha256sum"));
-        assert!(req.full_preview().contains("Rules changed; refresh first"));
+        let read = c.request(vec![rules::read("nat")]).unwrap();
+        assert_eq!(read.commands(), ["sudo iptables -t nat -S"]);
+        for forbidden in ["-n", "/bin/sh", "<<", "printf", "stty", "sha256sum"] {
+            assert!(!read.command().contains(forbidden), "{forbidden}");
+        }
+        let commands = vec![
+            "sudo iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -j SNAT --to-source 192.0.2.1"
+                .to_string(),
+            "sudo iptables -t nat -D PREROUTING -p tcp --dport 80 -j DNAT --to-destination 10.0.0.2:8080"
+                .to_string(),
+        ];
+        let batch = c.request(commands.clone()).unwrap();
+        assert_eq!(batch.preview(), commands.join("\n"));
+        assert!(c.request(Vec::new()).is_err());
+        assert!(c.request(vec!["".into()]).is_err());
+        assert!(c.request(vec!["echo one\necho two".into()]).is_err());
+        assert!(c.request(vec!["echo one\recho two".into()]).is_err());
     }
 }

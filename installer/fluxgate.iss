@@ -1,10 +1,10 @@
 ﻿; Inno Setup 6 script for FluxGate (Windows AMD64 only).
 ; The version is passed by CI; defaults match Cargo.toml for local runs.
 #ifndef AppVersion
-#define AppVersion "1.1.1"
+#define AppVersion "1.2.0"
 #endif
 #ifndef AppFileVersion
-#define AppFileVersion "1.1.1.0"
+#define AppFileVersion "1.2.0.0"
 #endif
 #define AppName "FluxGate"
 #define ExeName "FluxGate.exe"

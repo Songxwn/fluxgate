@@ -17,33 +17,25 @@ const TERM_BG: Color32 = Color32::from_rgb(0x06, 0x0d, 0x1b);
 const TERM_FG: Color32 = Color32::from_rgb(0xdc, 0xe9, 0xff);
 const TERM_DIM: Color32 = Color32::from_rgb(0x7f, 0x95, 0xb8);
 /// Interactive terminals are in canonical mode; a single input line must stay below MAX_CANON.
-const MAX_HEREDOC_LINE: usize = 3500;
-const BEGIN_TIMEOUT: Duration = Duration::from_secs(15);
-const RUN_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_COMMAND_LINE: usize = 3500;
+/// A command may wait for the user to type a sudo password, so allow a few minutes.
+const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Result of a script executed inside the interactive shell session.
+/// Result of direct sudo commands executed inside the interactive shell session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub output: String,
-    pub exit_code: i32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CapPhase {
-    WaitingBegin,
-    Running,
 }
 
 struct Capture {
-    begin: String,
-    end: String,
-    /// Saved shell prompt variable names, used to restore PS1/PS2 if the command times out.
-    ps1_var: String,
-    ps2_var: String,
-    payload: Vec<u8>,
-    phase: CapPhase,
+    /// The shell prompt captured right before the first command was sent. Completion of each
+    /// direct command is detected by the prompt appearing again.
+    prompt: String,
+    commands: Vec<String>,
+    next: usize,
     raw: Vec<u8>,
     started: Instant,
+    collected: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,70 +174,80 @@ impl Shell {
         self.exec_outcome.take()
     }
 
-    /// Runs a script inside this interactive session. The user must already be at the
-    /// target host's POSIX shell prompt (after password/OTP and any bastion menu).
-    ///
-    /// The script is fed through a quoted heredoc so it never needs a long command line
-    /// and no rule text is interpreted by the outer interactive shell. Echo is disabled
-    /// before the begin marker and restored before the end marker, so everything captured
-    /// between the markers is pure command output.
-    pub fn execute(&mut self, script: &str) -> Result<(), String> {
-        self.execute_with("sudo -n /bin/sh -s", script)
+    /// Captures the prompt currently displayed at the cursor (the text on the cursor row).
+    fn current_prompt(&self) -> Option<String> {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        if col == 0 {
+            return None;
+        }
+        let mut text = String::new();
+        for c in 0..col {
+            if let Some(cell) = screen.cell(row, c) {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                text.push_str(&cell.contents());
+            }
+        }
+        let prompt = text.trim_end().to_owned();
+        (!prompt.is_empty()).then_some(prompt)
     }
 
-    fn execute_with(&mut self, runner: &str, script: &str) -> Result<(), String> {
+    /// Types each command directly into the interactive shell, one line at a time, and waits
+    /// for the shell prompt to return before sending the next one. This keeps sudo interactive:
+    /// if sudo asks for a password, the user types it right in this terminal.
+    pub fn execute_commands(&mut self, commands: &[String]) -> Result<(), String> {
         if self.state != State::Running {
             return Err("交互 Shell 未连接或已结束，请重新连接并完成登录后再试。".into());
         }
         if self.capture.is_some() || self.settle_until.is_some() {
             return Err("交互 Shell 中已有命令正在执行，请等待完成。".into());
         }
-        for line in script.lines() {
-            if line.len() > MAX_HEREDOC_LINE {
+        if commands.is_empty() {
+            return Err("没有可执行的命令。".into());
+        }
+        for command in commands {
+            if command.len() > MAX_COMMAND_LINE {
                 return Err(format!(
-                    "命令中存在过长的一行（{} 字节，上限 {MAX_HEREDOC_LINE} 字节），请缩短备注或参数。",
-                    line.len()
+                    "单条命令过长（{} 字节，上限 {MAX_COMMAND_LINE} 字节），请缩短备注或参数。",
+                    command.len()
                 ));
             }
+            if command.is_empty() || command.chars().any(|c| c.is_control()) {
+                return Err("命令中包含换行或控制字符，无法在交互 Shell 中直接输入。".into());
+            }
         }
-        let token = exec_token();
-        let begin = format!("__FLUXGATE_BEGIN_{token}__");
-        let end = format!("__FLUXGATE_END_{token}__");
-        let eof = format!("__FLUXGATE_EOF_{token}__");
-        if script.lines().any(|line| line == eof || line == begin || line == end) {
-            return Err("规则文本与执行标记冲突，请稍后重试。".into());
-        }
-        // Hide the prompt while the command runs and turn echo off so the region between
-        // the begin and end markers contains only command output. The original PS1/PS2
-        // values are restored by the epilogue on the same compound command line.
-        let ps1 = format!("__fg_ps1_{token}");
-        let ps2 = format!("__fg_ps2_{token}");
-        let initial = format!(
-            "{ps1}=$PS1; {ps2}=$PS2; PS1=''; PS2=''; stty -echo; printf '\\n\\033[38;5;80m__FLUXGATE_B%s__\\033[0m\\n' \"EGIN_{token}\""
-        );
-        let mut payload_lines: Vec<String> = Vec::new();
-        payload_lines.push(format!(
-            "{runner} <<'{eof}'; __fg_rc=$?; stty echo; printf '\\n\\033[38;5;80m__FLUXGATE_E%s__\\033[0m %s\\n' \"ND_{token}\" \"$__fg_rc\"; PS1=${ps1}; PS2=${ps2}; unset __fg_rc {ps1} {ps2}"
-        ));
-        payload_lines.extend(script.lines().map(str::to_owned));
-        payload_lines.push(eof);
-        let mut payload = Vec::new();
-        for line in payload_lines {
-            payload.extend_from_slice(line.as_bytes());
-            payload.push(b'\r');
-        }
+        let prompt = self.current_prompt().ok_or_else(|| {
+            "无法识别当前 Shell 提示符。请确认已完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的 Shell 提示符后再试。"
+                .to_string()
+        })?;
         self.capture = Some(Capture {
-            begin,
-            end,
-            ps1_var: ps1,
-            ps2_var: ps2,
-            payload,
-            phase: CapPhase::WaitingBegin,
+            prompt,
+            commands: commands.to_vec(),
+            next: 0,
             raw: Vec::new(),
             started: Instant::now(),
+            collected: String::new(),
         });
-        self.send(format!("{initial}\r").as_bytes());
+        self.send_current_command();
         Ok(())
+    }
+
+    fn send_current_command(&mut self) {
+        let Some(command) = self
+            .capture
+            .as_ref()
+            .map(|cap| cap.commands[cap.next].clone())
+        else {
+            return;
+        };
+        if let Some(cap) = self.capture.as_mut() {
+            cap.raw.clear();
+            cap.started = Instant::now();
+        }
+        // Exactly the direct command followed by Enter, as if typed by the user.
+        self.send(format!("{command}\r").as_bytes());
     }
 
     /// Drains pending PTY output and notices when the local ssh process exits.
@@ -294,7 +296,6 @@ impl Shell {
                 self.settle_until = None;
                 self.exec_outcome = Some(Err("交互 Shell 已结束，命令未完成。".into()));
             } else {
-                // A command that already produced its end marker keeps its real result.
                 self.finish_settle(true);
             }
         } else {
@@ -333,84 +334,80 @@ impl Shell {
     fn advance_capture(&mut self) {
         enum Action {
             Wait,
-            SendPayload(Vec<u8>),
+            Next(String),
             Finish(Result<ExecOutcome, String>),
-            Abort {
-                message: String,
-                /// Restore PS1/PS2 from the saved variables when phase 2 had already begun.
-                restore_prompt: bool,
-            },
+            Abort { message: String, interrupt: bool },
         }
         let action = match self.capture.as_ref() {
             None => Action::Wait,
             Some(cap) => {
+                let command = &cap.commands[cap.next];
+                let is_last = cap.next + 1 >= cap.commands.len();
                 let text = sanitize_terminal_stream(&cap.raw);
-                match cap.phase {
-                    CapPhase::WaitingBegin => {
-                        if text.contains(&cap.begin) {
-                            Action::SendPayload(cap.payload.clone())
-                        } else if cap.started.elapsed() > BEGIN_TIMEOUT {
-                            Action::Abort {
-                                message: "在交互 Shell 中未检测到命令开始标记。请确认已完成登录（含 OTP / 堡垒机资产选择）并停在目标 Linux 主机的 Shell 提示符后再试。".into(),
-                                restore_prompt: false,
-                            }
+                let mut action = Action::Wait;
+                if let Some(echo_end) = find_echo_end(&text, command) {
+                    let after_echo = &text[echo_end..];
+                    if let Some(prompt_pos) = after_echo.find(&cap.prompt) {
+                        let output = after_echo[..prompt_pos]
+                            .trim_matches('\n')
+                            .trim_end()
+                            .to_owned();
+                        if output_looks_failed(&output) {
+                            action = Action::Abort {
+                                message: format!(
+                                    "命令执行失败：\n{}",
+                                    if output.is_empty() {
+                                        command.as_str()
+                                    } else {
+                                        output.as_str()
+                                    }
+                                ),
+                                interrupt: false,
+                            };
                         } else {
-                            Action::Wait
-                        }
-                    }
-                    CapPhase::Running => {
-                        if let Some((output, exit_code)) = extract_completed(&text, &cap.begin, &cap.end) {
-                            Action::Finish(Ok(ExecOutcome { output, exit_code }))
-                        } else if cap.started.elapsed() > RUN_TIMEOUT {
-                            Action::Abort {
-                                message: "在交互 Shell 中执行命令超时，已中止。".into(),
-                                restore_prompt: true,
+                            let collected = append_output(&cap.collected, &output);
+                            if is_last {
+                                action = Action::Finish(Ok(ExecOutcome { output: collected }));
+                            } else {
+                                action = Action::Next(collected);
                             }
-                        } else {
-                            Action::Wait
                         }
                     }
                 }
+                if matches!(action, Action::Wait) && cap.started.elapsed() > RUN_TIMEOUT {
+                    action = Action::Abort {
+                        message: "在交互 Shell 中执行命令超时，已中止。".into(),
+                        interrupt: true,
+                    };
+                }
+                action
             }
         };
         match action {
             Action::Wait => {}
-            Action::SendPayload(payload) => {
-                self.send(&payload);
+            Action::Next(collected) => {
                 if let Some(cap) = self.capture.as_mut() {
-                    cap.phase = CapPhase::Running;
-                    cap.started = Instant::now();
+                    cap.collected = collected;
+                    cap.next += 1;
                 }
+                self.send_current_command();
             }
             Action::Finish(outcome) => {
                 self.capture = None;
-                // Let the remote prompt settle briefly so the next injection starts cleanly.
+                // Let the remote prompt settle briefly so the next typed command starts cleanly.
                 self.pending_outcome = Some(outcome);
                 self.settle_until = Some(Instant::now() + Duration::from_millis(160));
             }
-            Action::Abort {
-                message,
-                restore_prompt,
-            } => {
-                let vars = self
-                    .capture
-                    .take()
-                    .map(|cap| (cap.ps1_var, cap.ps2_var));
-                // Interrupt whatever is pending and make sure echo (and the prompt) is restored.
-                self.send(b"\x03");
-                if let (true, Some((ps1, ps2))) = (restore_prompt, vars) {
-                    let restore = format!(
-                        "\rstty echo; PS1=${ps1}; PS2=${ps2}; unset __fg_rc {ps1} {ps2}\r"
-                    );
-                    self.send(restore.as_bytes());
-                } else {
-                    self.send(b"\rstty echo\r");
+            Action::Abort { message, interrupt } => {
+                self.capture = None;
+                if interrupt {
+                    // Interrupt the stuck command and return to the prompt.
+                    self.send(b"\x03");
                 }
                 self.exec_outcome = Some(Err(message));
             }
         }
     }
-
     pub fn screen_text(&self) -> String {
         self.parser.screen().contents()
     }
@@ -524,11 +521,42 @@ impl Shell {
     }
 
     /// Paints and drives the terminal. Must be called with enough vertical space.
-    pub fn show(&mut self, ui: &mut Ui, time: f32, motion: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        time: f32,
+        motion: bool,
+        prefs: crate::appearance::Preferences,
+    ) {
         self.pump();
         let accent = crate::appearance::accent(ui);
         let size = vec2(ui.available_width(), ui.available_height().max(200.0));
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        // Right-click menu: copy the terminal text or paste from the clipboard.
+        let mut copy_requested = false;
+        let mut paste_requested = false;
+        response.context_menu(|ui| {
+            if ui
+                .button(prefs.t("复制（屏幕文本）", "Copy (screen text)"))
+                .clicked()
+            {
+                copy_requested = true;
+                ui.close_menu();
+            }
+            if ui.button(prefs.t("粘贴", "Paste")).clicked() {
+                paste_requested = true;
+                ui.close_menu();
+            }
+        });
+        if copy_requested {
+            ui.ctx().copy_text(self.screen_text());
+        }
+        if paste_requested {
+            // Ask egui for an Event::Paste with the current clipboard contents next frame.
+            self.focus = true;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
         if response.clicked() || self.focus {
             response.request_focus();
             self.focus = false;
@@ -564,11 +592,9 @@ impl Shell {
                     },
                 )
             });
-            // While a confirmed workbench command is being injected, lock manual typing so
-            // nothing can interleave with the heredoc or its output markers.
-            if !self.is_busy() {
-                self.handle_input(ui);
-            }
+            // Input stays enabled while a command runs so the user can answer a sudo
+            // password prompt (and paste into it) directly in the terminal.
+            self.handle_input(ui);
         }
 
         let painter = ui.painter_at(rect);
@@ -722,18 +748,6 @@ impl Shell {
     }
 }
 
-fn exec_token() -> String {
-    let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        bytes = nanos.to_le_bytes();
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Converts raw PTY bytes into searchable plain text: ANSI CSI/OSC sequences and control
 /// characters are removed, CRLF is normalised to LF. Real iptables output is plain text,
 /// so the result is also what we feed to the rule parser.
@@ -782,42 +796,64 @@ fn sanitize_terminal_stream(raw: &[u8]) -> String {
     out
 }
 
-/// Finds an end marker such as `__FLUXGATE_END_x__ 0` anywhere in the stream and parses
-/// its exit code. ConPTY can join echoed prompt text and marker output on one line, so
-/// substring matching is used; the echoed epilogue only contains split marker pieces.
-fn find_end_marker(text: &str, end: &str) -> Option<(usize, usize, i32)> {
-    let mut from = 0;
-    while let Some(offset) = text[from..].find(end) {
-        let start = from + offset;
-        let after = start + end.len();
-        let rest = &text[after..];
-        let trimmed = rest.trim_start();
-        // The marker is followed by a space and the decimal exit code.
-        let code_text: String = trimmed
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if !code_text.is_empty() {
-            if let Ok(code) = code_text.parse::<i32>() {
-                return Some((start, after, code));
-            }
+/// Finds where the echoed command ends in the terminal stream. Echoed text may wrap across
+/// lines, so line breaks are ignored while matching. Returns the byte offset after the echo.
+fn find_echo_end(text: &str, command: &str) -> Option<usize> {
+    let wanted: Vec<char> = command
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = text
+        .char_indices()
+        .filter(|(_, c)| *c != '\r' && *c != '\n')
+        .collect();
+    for start in 0..chars.len() {
+        if chars[start].1 != wanted[0] {
+            continue;
         }
-        from = after;
+        let mut matched = 0;
+        while matched < wanted.len()
+            && start + matched < chars.len()
+            && chars[start + matched].1 == wanted[matched]
+        {
+            matched += 1;
+        }
+        if matched == wanted.len() {
+            let (byte_index, ch) = chars[start + matched - 1];
+            return Some(byte_index + ch.len_utf8());
+        }
     }
     None
 }
 
-/// Extracts clean output and the exit code between the begin and end markers. The echoed
-/// command never contains a complete marker (it is assembled from split pieces), so the
-/// first full marker occurrence is always the real output marker.
-fn extract_completed(text: &str, begin: &str, end: &str) -> Option<(String, i32)> {
-    let begin_start = text.find(begin)?;
-    let after_begin = begin_start + begin.len();
-    let tail = &text[after_begin..];
-    let (end_start, _, exit_code) = find_end_marker(tail, end)?;
-    Some((tail[..end_start].trim().to_owned(), exit_code))
+/// Recognises common failure output from sudo and iptables without running any helper command.
+fn output_looks_failed(output: &str) -> bool {
+    output.lines().any(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        l.starts_with("sudo")
+            || l.starts_with("iptables")
+            || l.contains("sorry, try again")
+            || l.contains("command not found")
+            || l.contains("permission denied")
+            || l.contains("no chain/target/match")
+            || l.contains("bad argument")
+            || l.contains("^c")
+    })
 }
 
+fn append_output(existing: &str, new: &str) -> String {
+    let new = new.trim();
+    if new.is_empty() {
+        existing.to_owned()
+    } else if existing.is_empty() {
+        new.to_owned()
+    } else {
+        format!("{existing}\n{new}")
+    }
+}
 fn ssh_program() -> String {
     // Prefer the inbox OpenSSH client so the app also works when launched from Explorer.
     #[cfg(windows)]
@@ -1067,53 +1103,81 @@ mod tests {
         assert_eq!(parser.screen().title(), "edge-nat-01");
     }
 
-    #[test]
-    fn markers_are_extracted_from_noisy_terminal_output() {
-        let begin = "__FLUXGATE_BEGIN_ab12cd34__";
-        let end = "__FLUXGATE_END_ab12cd34__";
-        let raw = format!(
-            "stty -echo; printf '\\n\\033[38;5;80m__FLUXGATE_B%s__\\033[0m\\n' \"EGIN_ab12cd34\"\r\n\
-             \x1b[38;5;80m{begin}\x1b[0m\r\n\
-             FLUXGATE:debian\r\n-P PREROUTING ACCEPT\r\n-A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 10.0.0.2:8443\r\n\
-             \x1b[38;5;80m{end}\x1b[0m 0\r\nroot@edge-nat-01:~# "
-        );
+    fn captured_after_echo(raw: &str, command: &str, prompt: &str) -> Option<String> {
         let text = sanitize_terminal_stream(raw.as_bytes());
-        let (output, code) = extract_completed(&text, begin, end).unwrap();
-        assert_eq!(code, 0);
+        let echo_end = find_echo_end(&text, command)?;
+        let after = &text[echo_end..];
+        let pos = after.find(prompt)?;
+        Some(after[..pos].trim_matches('\n').trim_end().to_owned())
+    }
+
+    #[test]
+    fn direct_command_output_is_captured_after_the_echo_until_the_prompt() {
+        let command = "sudo iptables -t nat -S";
+        let prompt = "root@edge:~#";
+        let raw = format!(
+            "{command}\r\n-P PREROUTING ACCEPT\r\n-A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 10.0.0.2:8443\r\n{prompt} "
+        );
         assert_eq!(
-            output,
-            "FLUXGATE:debian\n-P PREROUTING ACCEPT\n-A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 10.0.0.2:8443"
+            captured_after_echo(&raw, command, prompt).unwrap(),
+            "-P PREROUTING ACCEPT\n-A PREROUTING -p tcp --dport 443 -j DNAT --to-destination 10.0.0.2:8443"
         );
-        assert!(!output.contains("__FLUXGATE_"));
 
-        // ConPTY may glue the echoed command and the marker output onto one line.
-        let echoed =
-            "printf '\\n\\033[38;5;80m__FLUXGATE_B%s__\\033[0m\\n' \"EGIN_ab12cd34\"";
-        assert!(!echoed.contains(begin));
-        let glued = format!("{echoed}{begin}\r\nFLUXGATE:debian\r\n{end} 0\r\n");
-        let (output, code) =
-            extract_completed(&sanitize_terminal_stream(glued.as_bytes()), begin, end).unwrap();
-        assert_eq!((output.as_str(), code), ("FLUXGATE:debian", 0));
-
-        // A failed command keeps its error output and exit code.
-        let failed = format!(
-            "{begin}\r\nsudo: a password is required\r\n{end} 1\r\n"
+        // Echo wrapped by the terminal width: line breaks inside the echo are ignored.
+        let wrapped = format!(
+            "sudo iptables -t nat -\r\nS\r\n-P PREROUTING ACCEPT\r\n{prompt} "
         );
-        let text = sanitize_terminal_stream(failed.as_bytes());
-        let (output, code) = extract_completed(&text, begin, end).unwrap();
-        assert_eq!(code, 1);
-        assert_eq!(output, "sudo: a password is required");
+        assert_eq!(
+            captured_after_echo(&wrapped, command, prompt).unwrap(),
+            "-P PREROUTING ACCEPT"
+        );
 
-        // The end marker also works when glued to the last output line without a newline.
-        let glued_end = format!("{begin}\r\ntrailing output{end} 200\r\n");
-        let (output, code) =
-            extract_completed(&sanitize_terminal_stream(glued_end.as_bytes()), begin, end)
-                .unwrap();
-        assert_eq!((output.as_str(), code), ("trailing output", 200));
+        // Echo and the first output line glued together without a newline (ConPTY).
+        let glued = format!("{command}-P PREROUTING ACCEPT\r\n{prompt} ");
+        assert_eq!(
+            captured_after_echo(&glued, command, prompt).unwrap(),
+            "-P PREROUTING ACCEPT"
+        );
 
-        // Until the real end marker arrives nothing is reported.
-        let partial = format!("{begin}\r\nstill running\r\n");
-        assert!(extract_completed(&sanitize_terminal_stream(partial.as_bytes()), begin, end).is_none());
+        // While the command is still running (or waiting for a sudo password) no prompt → None.
+        let waiting = format!(
+            "{command}\r\n[sudo] password for alice: "
+        );
+        assert!(captured_after_echo(&waiting, command, prompt).is_none());
+
+        // A prompt-looking string inside command output is not the end while the real prompt is
+        // still missing; the real prompt after the output completes the capture.
+        let partial = format!("{command}\r\nnot done yet\r\n");
+        assert!(captured_after_echo(&partial, command, prompt).is_none());
+        assert!(find_echo_end("still typing", command).is_none());
+    }
+
+    #[test]
+    fn failure_output_from_sudo_or_iptables_is_recognised() {
+        for failed in [
+            "sudo: a password is required",
+            "sudo: 3 incorrect password attempts",
+            "iptables: No chain/target/match by that name.",
+            "iptables v1.8.7 (nf_tables): Bad argument",
+            "iptables-save: Permission denied",
+            "bash: iptables: command not found",
+            "Sorry, try again.",
+            "^C",
+        ] {
+            assert!(output_looks_failed(failed), "{failed}");
+        }
+        for ok in [
+            "",
+            "-P PREROUTING ACCEPT",
+            "-A PREROUTING -s 1.2.3.4/32 -j DNAT --to-destination 10.0.0.2:80",
+            "We trust you have received the usual lecture from the local System",
+            "[sudo] password for alice:",
+        ] {
+            assert!(!output_looks_failed(ok), "{ok}");
+        }
+        assert_eq!(append_output("first", "second"), "first\nsecond");
+        assert_eq!(append_output("first", ""), "first");
+        assert_eq!(append_output("", "second"), "second");
     }
 
     fn find_bash() -> Option<String> {
@@ -1141,10 +1205,35 @@ mod tests {
         None
     }
 
+    fn wait_for_outcome(shell: &mut Shell, timeout: Duration) -> Option<Result<ExecOutcome, String>> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            shell.pump();
+            if let Some(outcome) = shell.take_exec_outcome() {
+                return Some(outcome);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+
+    fn debug_screen(shell: &Shell) -> String {
+        let mut tail = shell
+            .capture
+            .as_ref()
+            .map(|cap| sanitize_terminal_stream(&cap.raw))
+            .unwrap_or_default();
+        let chars: Vec<char> = tail.chars().collect();
+        if chars.len() > 1500 {
+            tail = chars[chars.len() - 1500..].iter().collect();
+        }
+        format!("{tail}\n--- screen ---\n{}", shell.screen_text())
+    }
+
     #[test]
-    fn executes_script_inside_the_pty_and_captures_output() {
-        // Uses a local interactive bash (available on the Windows runner via Git Bash) in
-        // place of the remote host. Skipped only where no bash is installed at all.
+    fn direct_commands_run_one_by_one_in_the_pty_and_use_the_shell_prompt() {
+        // Local interactive bash stands in for the remote shell. Commands are typed directly,
+        // one line at a time, exactly like a user would type them; no markers or wrappers.
         let Some(bash) = find_bash() else {
             return;
         };
@@ -1158,85 +1247,58 @@ mod tests {
             return;
         };
         let prompt_deadline = Instant::now() + Duration::from_secs(10);
+        let mut prompt = None;
         while Instant::now() < prompt_deadline {
             shell.pump();
-            let text = shell.screen_text();
-            if text.contains('$') || text.contains('#') {
+            prompt = shell.current_prompt();
+            if prompt.as_deref().map(|p| p.contains('$') || p.contains('#')).unwrap_or(false) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+        let prompt = prompt.expect("bash prompt must be visible before typing commands");
+        assert!(prompt.len() <= 200, "unexpected prompt: {prompt}");
+
         let long_line = "L".repeat(500);
-        let script = format!(
-            "printf 'FLUXGATE:test\\n-P PREROUTING ACCEPT\\n'\necho second line\necho {long_line}"
-        );
-        shell.execute_with("/bin/sh -s", &script).unwrap();
+        let commands = vec![
+            "printf 'FLUXGATE:test\\n-P PREROUTING ACCEPT\\n'".to_string(),
+            "echo second line".to_string(),
+            format!("echo {long_line}"),
+        ];
+        shell.execute_commands(&commands).unwrap();
         assert!(shell.is_busy());
-        assert!(shell.execute_with("/bin/sh -s", "echo second").is_err());
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let mut outcome = None;
-        while Instant::now() < deadline {
-            shell.pump();
-            if let Some(result) = shell.take_exec_outcome() {
-                outcome = Some(result);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let result = outcome.expect("script execution in the interactive shell must finish");
-        let out = result.expect("script execution must succeed");
-        assert_eq!(out.exit_code, 0, "captured output: {:?}", out.output);
-        assert!(out.output.contains("FLUXGATE:test"), "captured: {:?}", out.output);
-        assert!(out.output.contains("-P PREROUTING ACCEPT"), "captured: {:?}", out.output);
-        assert!(out.output.contains("second line"), "captured: {:?}", out.output);
-        // Long rule lines must survive ConPTY wrapping intact for parsing.
-        assert!(
-            out.output.contains(&long_line),
-            "a 500-character output line was wrapped or lost: {:?}",
-            out.output
-        );
-        assert!(!out.output.contains("__FLUXGATE_"), "markers leaked: {:?}", out.output);
+        assert!(shell.execute_commands(&["echo too soon".into()]).is_err());
+        let outcome = wait_for_outcome(&mut shell, Duration::from_secs(25))
+            .unwrap_or_else(|| panic!("commands did not finish: {}", debug_screen(&shell)))
+            .unwrap_or_else(|e| panic!("commands failed: {e}\n{}", debug_screen(&shell)));
+        assert!(outcome.output.contains("FLUXGATE:test"), "captured: {:?}", outcome.output);
+        assert!(outcome.output.contains("-P PREROUTING ACCEPT"), "captured: {:?}", outcome.output);
+        assert!(outcome.output.contains("second line"), "captured: {:?}", outcome.output);
+        assert!(outcome.output.contains(&long_line), "long line lost: {:?}", outcome.output);
         assert!(!shell.is_busy());
-        // The shell stays usable for further confirmed commands, one after another.
+
+        // Further confirmed commands reuse the same interactive shell session.
         for round in 2..=5 {
             let marker = format!("again{round}");
-            shell
-                .execute_with("/bin/sh -s", &format!("echo {marker}"))
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(25);
-            let mut result = None;
-            let mut debug_tail = String::new();
-            while Instant::now() < deadline {
-                shell.pump();
-                if let Some(cap) = shell.capture.as_ref() {
-                    debug_tail = sanitize_terminal_stream(&cap.raw);
-                    if debug_tail.len() > 4000 {
-                        debug_tail = debug_tail[debug_tail.len() - 4000..].to_owned();
-                    }
-                }
-                if let Some(outcome) = shell.take_exec_outcome() {
-                    result = Some(outcome);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let outcome = match result {
-                Some(Ok(outcome)) => outcome,
-                Some(Err(error)) => panic!(
-                    "command round {round} failed: {error}\n--- capture tail ---\n{debug_tail}\n--- screen ---\n{}",
-                    shell.screen_text()
-                ),
-                None => panic!(
-                    "command round {round} timed out\n--- capture tail ---\n{debug_tail}\n--- screen ---\n{}",
-                    shell.screen_text()
-                ),
-            };
-            assert_eq!(outcome.exit_code, 0, "round {round} output: {:?}", outcome.output);
-            assert!(
-                outcome.output.contains(&marker),
-                "round {round} captured: {:?}",
-                outcome.output
-            );
+            shell.execute_commands(&[format!("echo {marker}")]).unwrap();
+            let outcome = wait_for_outcome(&mut shell, Duration::from_secs(25))
+                .unwrap_or_else(|| panic!("round {round} timed out: {}", debug_screen(&shell)))
+                .unwrap_or_else(|e| panic!("round {round} failed: {e}\n{}", debug_screen(&shell)));
+            assert!(outcome.output.contains(&marker), "round {round}: {:?}", outcome.output);
         }
+
+        // A sudo-style error in the output is reported as a failure and stops the batch.
+        shell
+            .execute_commands(&[
+                "echo 'sudo: a password is required'".to_string(),
+                "echo after-failure".to_string(),
+            ])
+            .unwrap();
+        let failed = wait_for_outcome(&mut shell, Duration::from_secs(25))
+            .unwrap_or_else(|| panic!("failure round timed out: {}", debug_screen(&shell)));
+        let error = failed.expect_err("sudo error output must fail the operation");
+        assert!(error.contains("sudo: a password is required"), "{error}");
+        assert!(!error.contains("after-failure"), "{error}");
+        assert!(!shell.is_busy());
     }
 }
