@@ -815,5 +815,6 @@ const MESSAGES: &[(&str, &str)] = &[
     ("终端进程已结束：", "Terminal process ended: "),
     ("无法启动本地 OpenSSH：", "Cannot start local OpenSSH: "),
     ("无法打开伪终端：", "Cannot open the pseudo terminal: "),
+    ("无法读取终端输出：", "Cannot read terminal output: "),
     ("无法连接终端标准输入：", "Cannot open the terminal input stream: "),
 ];

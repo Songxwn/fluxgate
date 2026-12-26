@@ -277,6 +277,17 @@ impl Rule {
         Ok(args)
     }
 
+    /// Human-readable rule arguments for previews: the edited form for simple SNAT/DNAT
+    /// rules, or the raw extended arguments for custom/advanced rules.
+    pub fn rendered_spec(&self) -> String {
+        if self.advanced {
+            return self.spec.clone();
+        }
+        self.form()
+            .map(|args| shell_words::join(&args))
+            .unwrap_or_else(|_| self.spec.clone())
+    }
+
     pub fn action(&self, table: &str, delete: bool) -> Result<String, String> {
         let op = if delete {
             "-D"

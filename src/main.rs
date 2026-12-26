@@ -782,12 +782,11 @@ impl Desk {
         {
             self.prepare_save();
         }
-        ui.weak(l.t(
-            "写入系统持久化文件，重启后仍生效；不清空当前规则。",
-            "Writes the system persistence file so rules survive reboot; nothing is flushed.",
-        ));
         ui.separator();
-        ui.weak("OpenSSH · sudo -n · 每次执行均需确认");
+        ui.weak(l.t(
+            "OpenSSH · sudo -n · 每次执行均需确认",
+            "OpenSSH · sudo -n · every run needs confirmation",
+        ));
     }
 
     fn apply_profile(&mut self, profile: Profile) {
@@ -1490,7 +1489,7 @@ impl Desk {
                                 badge(ui, kind, color);
                                 match change {
                                     Change::Add(rule) => {
-                                        let text = format!("{} · {}", rule.chain, rule.spec);
+                                        let text = format!("{} · {}", rule.chain, rule.rendered_spec());
                                         ui.monospace(short(&text, 92)).on_hover_text(&text);
                                     }
                                     Change::Delete(rule) => {
@@ -1501,7 +1500,12 @@ impl Desk {
                                         ui.monospace(RichText::new(short(&original.spec, 34)).strikethrough().weak())
                                             .on_hover_text(&original.spec);
                                         ui.label("→");
-                                        let text = format!("{} #{} · {}", updated.chain, original.number, updated.spec);
+                                        let text = format!(
+                                            "{} #{} · {}",
+                                            updated.chain,
+                                            original.number,
+                                            updated.rendered_spec()
+                                        );
                                         ui.monospace(short(&text, 60)).on_hover_text(&text);
                                     }
                                 }
@@ -1805,7 +1809,7 @@ impl Desk {
                                             badge(ui, kind, color);
                                             match change {
                                                 Change::Add(rule) => {
-                                                    let text = format!("{} · {}", rule.chain, rule.spec);
+                                                    let text = format!("{} · {}", rule.chain, rule.rendered_spec());
                                                     ui.monospace(short(&text, 118)).on_hover_text(&text);
                                                 }
                                                 Change::Delete(rule) => {
@@ -1815,7 +1819,12 @@ impl Desk {
                                                 Change::Replace { original, updated } => {
                                                     ui.vertical(|ui| {
                                                         let old = format!("{} #{} · {}", original.chain, original.number, original.spec);
-                                                        let new = format!("{} #{} · {}", updated.chain, original.number, updated.spec);
+                                                        let new = format!(
+                                                            "{} #{} · {}",
+                                                            updated.chain,
+                                                            original.number,
+                                                            updated.rendered_spec()
+                                                        );
                                                         ui.monospace(RichText::new(short(&old, 110)).strikethrough().weak())
                                                             .on_hover_text(&old);
                                                         ui.monospace(RichText::new(short(&new, 110)).color(warn(ui)))
@@ -1881,12 +1890,8 @@ impl Desk {
                         .id_salt("command-preview")
                         .max_height(preview_height)
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(shown).monospace().color(rgb(0xd9e9ff)),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
+                            // Wrapping (rather than clipping) keeps every confirmed command visible.
+                            ui.label(RichText::new(shown).monospace().color(rgb(0xd9e9ff)));
                         });
                 });
             ui.add_space(6.);

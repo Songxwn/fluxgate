@@ -82,6 +82,7 @@ impl Batch {
             .position(|c| matches!(c, Change::Delete(rule) if key(rule) == wanted))
     }
 
+    #[cfg(test)]
     pub fn add_index(&self, added: &Rule) -> Option<usize> {
         let wanted = key(added);
         self.changes
@@ -280,6 +281,23 @@ mod tests {
         assert!(script.contains("Rules changed; refresh first"));
         assert!(script.contains("\niptables -t nat -R POSTROUTING 1 "));
         assert!(script.contains("\niptables -t nat -A POSTROUTING "));
+    }
+
+    #[test]
+    fn preview_specs_are_rendered_for_form_based_rules() {
+        let added = snat();
+        assert!(added.spec.is_empty(), "form rules do not store a raw spec");
+        let shown = added.rendered_spec();
+        assert!(shown.contains("-o eth0") || shown.contains("--to-source 203.0.113.9"));
+        assert!(shown.contains("office uplink"));
+        let mut edited = rows()[2].clone();
+        edited.to = "198.51.100.77".into();
+        assert!(edited.rendered_spec().contains("--to-source 198.51.100.77"));
+        assert!(!edited.rendered_spec().contains("198.51.100.10"));
+        // Advanced rules keep their raw extended arguments for previews.
+        let advanced = rows()[1].clone();
+        assert!(advanced.advanced);
+        assert_eq!(advanced.rendered_spec(), advanced.spec);
     }
 
     #[test]
