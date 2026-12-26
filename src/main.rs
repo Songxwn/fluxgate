@@ -499,7 +499,8 @@ fn endpoint(addr: &str, port: &str) -> String {
     let mut text = if addr.is_empty() {
         "*".to_owned()
     } else {
-        addr.to_owned()
+        // `iptables -S` prints single-host addresses as /32; keep the table compact.
+        addr.strip_suffix("/32").unwrap_or(addr).to_owned()
     };
     if !port.is_empty() {
         text.push(':');
@@ -870,8 +871,8 @@ impl Desk {
             }
             Auth::Password => {
                 ui.weak(l.t(
-                    "连接 SSH 后在交互窗口中输入密码、OTP 或验证码；JumpServer 等堡垒机的菜单也在窗口中完成。应用不保存密码。",
-                    "Enter passwords, OTPs or verification codes in the interactive Shell after connecting. Bastion menus such as JumpServer are handled there too; nothing is saved.",
+                    "连接 SSH 后在交互窗口中输入密码 / OTP；JumpServer 等堡垒机菜单也在窗口中完成。不保存密码。",
+                    "Enter password / OTP in the interactive Shell; bastion menus such as JumpServer are handled there too. Nothing is saved.",
                 ));
             }
             Auth::Key => {
@@ -1185,8 +1186,8 @@ impl Desk {
                 ui.label(summary);
                 ui.add_space(2.);
                 ui.weak(l.t(
-                    "连接后在窗口中完成登录（密码 / OTP / 私钥口令；JumpServer 等堡垒机也在此选择资产）。之后读取规则、批量应用和持久化保存都会在本窗口内执行。",
-                    "Complete login in this window (password / OTP / key passphrase, and any JumpServer asset menu). Rule loads, batch applies and persistence saves then run inside this same Shell.",
+                    "连接后在本窗口完成登录（密码 / OTP / 私钥口令 / JumpServer 堡垒机菜单）。之后读取、批量应用和持久化保存都会在本窗口内执行。",
+                    "Complete login in this window (password / OTP / key passphrase / JumpServer menu). Rule loads, batch applies and persistence saves then run in this same Shell.",
                 ));
                 ui.add_space(10.);
                 if primary(ui, l.t("连接终端", "Connect terminal")) {
@@ -1743,7 +1744,7 @@ impl Desk {
             .show(ui, |ui| {
                 egui::Grid::new("rules")
                     .striped(true)
-                    .spacing([14., 9.])
+                    .spacing([12., 9.])
                     .min_col_width(30.)
                     .show(ui, |ui| {
                         for h in [
@@ -1793,8 +1794,12 @@ impl Desk {
                                         if ui
                                             .add_enabled(
                                                 !self.stale,
-                                                egui::Button::new(l.t("编辑成对", "Edit pair")).small(),
+                                                egui::Button::new(l.t("编辑", "Edit")).small(),
                                             )
+                                            .on_hover_text(l.t(
+                                                "成对编辑：同时修改 DNAT 与 SNAT",
+                                                "Edit the pair: change DNAT and SNAT together",
+                                            ))
                                             .clicked()
                                         {
                                             edit_pair_now = Some((r.clone(), snat.clone()));
@@ -1803,11 +1808,15 @@ impl Desk {
                                             .add_enabled(
                                                 !self.stale,
                                                 egui::Button::new(
-                                                    RichText::new(l.t("删除成对", "Delete pair"))
+                                                    RichText::new(l.t("删除", "Delete"))
                                                         .color(danger(ui)),
                                                 )
                                                 .small(),
                                             )
+                                            .on_hover_text(l.t(
+                                                "成对删除：同时删除 DNAT 与 SNAT",
+                                                "Delete the pair: remove both DNAT and SNAT",
+                                            ))
                                             .clicked()
                                         {
                                             delete_pair_now = Some((r.clone(), snat.clone()));
@@ -1854,7 +1863,7 @@ impl Desk {
                                     ui.horizontal(|ui| {
                                         ui.colored_label(
                                             accent(ui),
-                                            RichText::new(l.t("回程 SNAT", "return SNAT")).size(11.5).strong(),
+                                            RichText::new("SNAT →").size(12.).strong(),
                                         );
                                         ui.monospace(shown_snat.to.clone());
                                     });
@@ -2196,6 +2205,7 @@ impl Desk {
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt("editor-scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Grid::new("fields")
                         .spacing([24., 10.])
@@ -2349,6 +2359,7 @@ impl Desk {
             egui::ScrollArea::vertical()
                 .id_salt("pair-editor-scroll")
                 .max_height((ui.available_height() - 96.0).max(160.0))
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Grid::new("pair-fields")
                         .spacing([24., 10.])
@@ -2596,10 +2607,10 @@ impl Desk {
             .batch
             .changes()
             .iter()
-            .map(|c| if matches!(c, Change::Replace { .. }) { 54.0 } else { 38.0 })
+            .map(|c| if matches!(c, Change::Replace { .. }) { 62.0 } else { 46.0 })
             .sum::<f32>()
-            + 10.0)
-            .clamp(170.0, 224.0);
+            + 14.0)
+            .clamp(180.0, 236.0);
                     egui::ScrollArea::vertical()
                         .id_salt("confirm-diff")
                         .max_height(diff_height)
