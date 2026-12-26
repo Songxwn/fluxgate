@@ -625,6 +625,7 @@ impl Desk {
                     let normalized = stdout.replace("\r\n", "\n");
                     let parsed = rules::parse_s_output(&normalized);
                     let previous_chain_filter = self.filter_chain.clone();
+                    let previous_system = self.system;
                     self.clear_rules();
                     match parsed {
                         Ok((chains, rows)) => {
@@ -635,6 +636,8 @@ impl Desk {
                             {
                                 self.filter_chain = previous_chain_filter;
                             }
+                            // Keep a manually chosen persistence format across refreshes.
+                            self.system = previous_system;
                             self.chains = chains;
                             self.rows = rows;
                             self.loaded = true;

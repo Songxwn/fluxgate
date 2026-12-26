@@ -347,7 +347,7 @@ impl Shell {
                 let mut action = Action::Wait;
                 if let Some(echo_end) = find_echo_end(&text, command) {
                     let after_echo = &text[echo_end..];
-                    if let Some(prompt_pos) = after_echo.find(&cap.prompt) {
+                    if let Some(prompt_pos) = find_prompt_position(after_echo, &cap.prompt) {
                         let output = after_echo[..prompt_pos]
                             .trim_matches('\n')
                             .trim_end()
@@ -829,6 +829,27 @@ fn find_echo_end(text: &str, command: &str) -> Option<usize> {
     None
 }
 
+/// Finds the completion prompt after the echoed command. Long prompts (user@host etc.)
+/// are specific enough to match anywhere; short prompts such as `#` or `$` must start a
+/// line so a character in command output cannot end the capture early.
+fn find_prompt_position(text: &str, prompt: &str) -> Option<usize> {
+    if prompt.is_empty() {
+        return None;
+    }
+    if prompt.len() >= 6 {
+        return text.find(prompt);
+    }
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(prompt) {
+        let pos = from + offset;
+        if pos == 0 || text[..pos].ends_with('\n') {
+            return Some(pos);
+        }
+        from = pos + prompt.len();
+    }
+    None
+}
+
 /// Recognises common failure output from sudo and iptables without running any helper command.
 fn output_looks_failed(output: &str) -> bool {
     output.lines().any(|line| {
@@ -1150,6 +1171,14 @@ mod tests {
         let partial = format!("{command}\r\nnot done yet\r\n");
         assert!(captured_after_echo(&partial, command, prompt).is_none());
         assert!(find_echo_end("still typing", command).is_none());
+
+        // Short root/user prompts only match at the start of a line.
+        let root_raw = "sudo iptables -t nat -S\r\n-A PREROUTING -m comment --comment '# keep' -j RETURN\r\n# ";
+        let text = sanitize_terminal_stream(root_raw.as_bytes());
+        let end = find_echo_end(&text, command).unwrap();
+        let pos = find_prompt_position(&text[end..], "#").unwrap();
+        assert!(text[end..][..pos].contains("--comment '# keep'"));
+        assert!(find_prompt_position("echo '# in output'\n", "#").is_none());
     }
 
     #[test]

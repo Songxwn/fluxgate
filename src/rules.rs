@@ -381,4 +381,40 @@ mod tests {
         assert!(args.contains(&r.comment));
         assert!(args.contains(&"--to-source".into()));
     }
+
+    #[test]
+    fn read_and_persistence_commands_are_direct_sudo_commands() {
+        assert_eq!(read("nat"), "sudo iptables -t nat -S");
+        assert_eq!(read("filter"), "sudo iptables -t filter -S");
+        assert_eq!(
+            System::Debian.save_command(),
+            "sudo iptables-save | sudo tee /etc/iptables/rules.v4 > /dev/null"
+        );
+        assert_eq!(
+            System::CentOS.save_command(),
+            "sudo iptables-save | sudo tee /etc/sysconfig/iptables > /dev/null"
+        );
+        for command in [read("nat"), System::Debian.save_command(), System::CentOS.save_command()] {
+            for forbidden in ["-n", "/bin/sh", "<<", "mktemp", "sha256sum", "stty"] {
+                assert!(!command.contains(forbidden), "{forbidden} in {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_s_output_ignores_sudo_prompts_and_lecture_text() {
+        let text = "[sudo] password for alice: \r\n\
+                    We trust you have received the usual lecture from the local System\r\n\
+                    Administrator.\r\n\r\n\
+                        #1) Respect the privacy of others.\r\n\
+                    -P PREROUTING ACCEPT\r\n\
+                    -A PREROUTING -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.0.0.2:8443\r\n";
+        let (chains, rows) = parse_s_output(text).unwrap();
+        assert_eq!(chains, vec!["PREROUTING".to_string()]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].dport, "443");
+        assert_eq!(rows[0].to, "10.0.0.2:8443");
+        let error = parse_s_output("sudo: a password is required").unwrap_err();
+        assert!(error.contains("未收到链信息"));
+    }
 }
