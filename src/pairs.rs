@@ -368,7 +368,12 @@ mod tests {
         let (dnat, snat) = build_pair(&udp).unwrap();
         assert!(dnat.input == "eth1" && dnat.output.is_empty());
         assert!(snat.output == "eth0" && snat.input.is_empty());
-        assert!(dnat.rendered_spec().contains("lab 'udp' pair"));
-        assert!(snat.rendered_spec().contains("lab 'udp' pair"));
+        let comment = "lab 'udp' pair".to_string();
+        assert!(shell_words::split(&dnat.rendered_spec())
+            .unwrap()
+            .contains(&comment));
+        assert!(shell_words::split(&snat.rendered_spec())
+            .unwrap()
+            .contains(&comment));
     }
 }

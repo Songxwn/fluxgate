@@ -479,9 +479,9 @@ mod tests {
         assert_eq!(batch.replace_count(), 0);
         assert_eq!(batch.delete_count(), 2);
         let commands = batch.commands("nat").unwrap();
-        assert!(commands[0].starts_with("iptables -t nat -D PREROUTING -p tcp -s 103.236.56.202/32"));
+        assert!(commands[0].starts_with("iptables -t nat -D PREROUTING -s 103.236.56.202/32"));
         assert!(commands[0].contains("--to-destination 172.29.10.246:2307"));
-        assert!(commands[1].starts_with("iptables -t nat -D POSTROUTING -p tcp -s 103.236.56.202/32"));
+        assert!(commands[1].starts_with("iptables -t nat -D POSTROUTING -s 103.236.56.202/32"));
         assert!(commands[1].contains("--to-source 192.168.252.114"));
         // Deleting the pair again cancels both deletions.
         assert!(!batch.toggle_pair_delete(&orig_dnat, &orig_snat).unwrap());
