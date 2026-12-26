@@ -158,9 +158,55 @@ fn main() -> eframe::Result {
             install_fonts(ctx);
             let prefs = Preferences::load();
             prefs.apply(ctx);
+            if std::env::args().any(|a| a == "--demo") {
+                return Ok(Box::new(demo_desk()));
+            }
             Ok(Box::new(Desk::new(Sessions::load(), prefs)))
         }),
     )
+}
+
+fn demo_desk() -> Desk {
+    const SAMPLE: &str = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n\
+-A PREROUTING -p tcp -m tcp --dport 443 -j DNAT --to-destination 10.20.0.11:8443\n\
+-A PREROUTING -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.20.0.12:8080\n\
+-A PREROUTING -p udp -m udp --dport 51820 -j DNAT --to-destination 10.20.0.5:51820\n\
+-A PREROUTING -s 198.51.100.0/24 -j RETURN\n\
+-A POSTROUTING -s 10.20.0.0/24 -o eth0 -j SNAT --to-source 203.0.113.10\n\
+-A POSTROUTING -s 10.20.8.0/24 -o eth0 -j SNAT --to-source 203.0.113.20\n\
+-A POSTROUTING -j MASQUERADE\n";
+    let (chains, rows) = rules::parse(SAMPLE).unwrap();
+    let mut desk = Desk::new(Sessions::default(), Preferences::default());
+    desk.conn.host = "203.0.113.10".into();
+    desk.conn.user = "ops".into();
+    desk.chains = chains;
+    desk.rows = rows;
+    desk.detected = Some(System::Debian);
+    desk.system = Some(System::Debian);
+    desk.loaded = true;
+    desk.snapshot = SAMPLE.into();
+    let mut edited = desk.rows[5].clone();
+    edited.to = "203.0.113.25".into();
+    edited.comment = "db replicas".into();
+    desk.batch.queue_edit(desk.rows[5].clone(), edited).unwrap();
+    desk.batch.toggle_delete(&desk.rows[1]).unwrap();
+    let mut added = Rule::new("SNAT");
+    added.src = "10.20.99.0/24".into();
+    added.output = "eth0".into();
+    added.to = "203.0.113.99".into();
+    added.comment = "lab uplink".into();
+    desk.batch.queue_new(added).unwrap();
+    desk.status = "演示模式：示例规则只保存在内存中，不会连接任何服务器。".into();
+    match std::env::var("FLUXGATE_DEMO_VIEW").as_deref() {
+        Ok("editor") => {
+            let rule = desk.rows[2].clone();
+            desk.open_edit(&rule);
+        }
+        Ok("confirm") => desk.prepare_batch(),
+        Ok("shell") => desk.workspace = 1,
+        _ => {}
+    }
+    desk
 }
 
 fn install_fonts(ctx: &egui::Context) {
