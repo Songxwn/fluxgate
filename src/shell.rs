@@ -1287,6 +1287,35 @@ mod tests {
             assert!(outcome.output.contains(&marker), "round {round}: {:?}", outcome.output);
         }
 
+        // A command may stop and wait for the user to type a password (like sudo does).
+        // Typing into the terminal while the command is running lets it continue.
+        shell
+            .execute_commands(&["read -r -p 'Password: ' pw; echo got:$pw".to_string()])
+            .unwrap();
+        let wait_prompt = Instant::now() + Duration::from_secs(10);
+        let mut saw_prompt = false;
+        while Instant::now() < wait_prompt {
+            shell.pump();
+            let waiting = shell
+                .capture
+                .as_ref()
+                .map(|cap| sanitize_terminal_stream(&cap.raw))
+                .unwrap_or_default();
+            if waiting.contains("Password:") {
+                saw_prompt = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_prompt, "password prompt never appeared: {}", debug_screen(&shell));
+        assert!(shell.is_busy());
+        shell.send(b"secret\r");
+        let outcome = wait_for_outcome(&mut shell, Duration::from_secs(25))
+            .unwrap_or_else(|| panic!("password command timed out: {}", debug_screen(&shell)))
+            .unwrap_or_else(|e| panic!("password command failed: {e}\n{}", debug_screen(&shell)));
+        assert!(outcome.output.contains("got:secret"), "captured: {:?}", outcome.output);
+        assert!(!shell.is_busy());
+
         // A sudo-style error in the output is reported as a failure and stops the batch.
         shell
             .execute_commands(&[
