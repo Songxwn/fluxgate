@@ -212,18 +212,20 @@ impl Shell {
         if script.lines().any(|line| line == eof || line == begin || line == end) {
             return Err("规则文本与执行标记冲突，请稍后重试。".into());
         }
-        // Markers are assembled by printf from split pieces so the echoed setup line can
-        // never be mistaken for the real begin marker.
+        // Hide the prompt while the command runs and turn echo off so the region between
+        // the begin and end markers contains only command output. The original PS1/PS2
+        // values are restored by the epilogue on the same compound command line.
+        let ps1 = format!("__fg_ps1_{token}");
+        let ps2 = format!("__fg_ps2_{token}");
         let initial = format!(
-            "stty -echo; printf '\\n\\033[38;5;80m__FLUXGATE_B%s__\\033[0m\\n' \"EGIN_{token}\""
+            "{ps1}=$PS1; {ps2}=$PS2; PS1=''; PS2=''; stty -echo; printf '\\n\\033[38;5;80m__FLUXGATE_B%s__\\033[0m\\n' \"EGIN_{token}\""
         );
         let mut payload_lines: Vec<String> = Vec::new();
-        payload_lines.push(format!("{runner} <<'{eof}'"));
+        payload_lines.push(format!(
+            "{runner} <<'{eof}'; __fg_rc=$?; stty echo; printf '\\n\\033[38;5;80m__FLUXGATE_E%s__\\033[0m %s\\n' \"ND_{token}\" \"$__fg_rc\"; PS1=${ps1}; PS2=${ps2}; unset __fg_rc {ps1} {ps2}"
+        ));
         payload_lines.extend(script.lines().map(str::to_owned));
         payload_lines.push(eof);
-        payload_lines.push(format!(
-            "__fg_rc=$?; stty echo; printf '\\n\\033[38;5;80m__FLUXGATE_E%s__\\033[0m %s\\n' \"ND_{token}\" \"$__fg_rc\""
-        ));
         let mut payload = Vec::new();
         for line in payload_lines {
             payload.extend_from_slice(line.as_bytes());
