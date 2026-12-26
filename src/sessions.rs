@@ -112,14 +112,6 @@ impl Sessions {
         self.items.contains_key(name.trim())
     }
 
-    pub fn profile(&self, name: &str) -> Option<Profile> {
-        self.items.get(name.trim()).cloned()
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.items.keys().cloned().collect()
-    }
-
     pub fn ui(&mut self, ui: &mut Ui, l: Preferences, conn: &Connection, table: &str) -> Option<Profile> {
         let mut selection = None;
         ui.horizontal(|ui| {

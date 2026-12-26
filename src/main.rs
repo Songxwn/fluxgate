@@ -39,6 +39,8 @@ mod tests {
     #[test]
     fn staged_edits_build_a_single_guarded_sudo_request() {
         let mut desk = loaded_desk();
+        desk.conn.host = "example.org".into();
+        desk.conn.user = "ops".into();
         let mut edited = desk.rows[0].clone();
         edited.dport = "8443".into();
         edited.to = "10.0.0.3:9443".into();
@@ -284,7 +286,7 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
 fn badge(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(with_alpha(color, 0.14))
-        .stroke(Stroke::new(1.0, with_alpha(color, 0.38)))
+        .stroke(Stroke::new(1.0_f32, with_alpha(color, 0.38)))
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -1170,7 +1172,7 @@ impl Desk {
         if self.stale {
             egui::Frame::new()
                 .fill(with_alpha(warn(ui), 0.10))
-                .stroke(Stroke::new(1.0, with_alpha(warn(ui), 0.45)))
+                .stroke(Stroke::new(1.0_f32, with_alpha(warn(ui), 0.45)))
                 .corner_radius(10)
                 .inner_margin(10)
                 .show(ui, |ui| {
@@ -1188,7 +1190,7 @@ impl Desk {
         if self.failed && !self.status.is_empty() {
             egui::Frame::new()
                 .fill(with_alpha(danger(ui), 0.09))
-                .stroke(Stroke::new(1.0, with_alpha(danger(ui), 0.42)))
+                .stroke(Stroke::new(1.0_f32, with_alpha(danger(ui), 0.42)))
                 .corner_radius(10)
                 .inner_margin(10)
                 .show(ui, |ui| {
@@ -1358,7 +1360,7 @@ impl Desk {
         let mut edit_add: Option<(usize, Draft)> = None;
         egui::Frame::new()
             .fill(with_alpha(warn(ui), 0.075))
-            .stroke(Stroke::new(1.0, with_alpha(warn(ui), 0.42)))
+            .stroke(Stroke::new(1.0_f32, with_alpha(warn(ui), 0.42)))
             .corner_radius(12)
             .inner_margin(12)
             .show(ui, |ui| {
@@ -1610,7 +1612,7 @@ impl Desk {
             if !error_text.is_empty() {
                 egui::Frame::new()
                     .fill(with_alpha(danger(ui), 0.10))
-                    .stroke(Stroke::new(1.0, with_alpha(danger(ui), 0.4)))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(danger(ui), 0.4)))
                     .corner_radius(8)
                     .inner_margin(9)
                     .show(ui, |ui| {
@@ -1678,7 +1680,7 @@ impl Desk {
                     if !self.batch.is_empty() {
                         egui::Frame::new()
                             .fill(with_alpha(warn(ui), 0.09))
-                            .stroke(Stroke::new(1.0, with_alpha(warn(ui), 0.4)))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(warn(ui), 0.4)))
                             .corner_radius(8)
                             .inner_margin(9)
                             .show(ui, |ui| {
@@ -1779,7 +1781,7 @@ impl Desk {
             let preview_height = (ui.available_height() - 128.0).clamp(80.0, 260.0);
             egui::Frame::new()
                 .fill(rgb(0x081120))
-                .stroke(Stroke::new(1.0, with_alpha(rgb(0x8be9ff), 0.22)))
+                .stroke(Stroke::new(1.0_f32, with_alpha(rgb(0x8be9ff), 0.22)))
                 .corner_radius(10)
                 .inner_margin(14)
                 .show(ui, |ui| {
@@ -1873,7 +1875,7 @@ impl eframe::App for Desk {
                 let rect = ui.max_rect();
                 let line = ctx.style().visuals.window_stroke.color;
                 ui.painter()
-                    .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, line));
+                    .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, line));
                 if self.prefs.motion {
                     appearance::shimmer(
                         ui.painter(),

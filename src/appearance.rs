@@ -97,7 +97,7 @@ impl Preferences {
         v.extreme_bg_color = pair(rgb(0xf3f7fd), rgb(0x0a1324));
         v.faint_bg_color = pair(rgb(0xf4f8fd), rgb(0x1a2945));
         v.selection.bg_fill = pair(rgb(0xdbe8ff), rgb(0x263f76));
-        v.selection.stroke = Stroke::new(1.5, pair(rgb(0x225acc), rgb(0x8fd8ff)));
+        v.selection.stroke = Stroke::new(1.5_f32, pair(rgb(0x225acc), rgb(0x8fd8ff)));
         v.hyperlink_color = pair(rgb(0x1f5bd8), rgb(0x7cd8ff));
         v.widgets.noninteractive.bg_stroke = border;
         v.widgets.noninteractive.fg_stroke.color = ink;
@@ -160,7 +160,7 @@ impl Preferences {
             p.rect_stroke(
                 rect,
                 11,
-                Stroke::new(1.0, with_alpha(rgb(0x8be9ff), 0.45)),
+                Stroke::new(1.0_f32, with_alpha(rgb(0x8be9ff), 0.45)),
                 egui::StrokeKind::Inside,
             );
             // Two opposing flow arrows: the visual signature of FluxGate.
@@ -388,8 +388,8 @@ pub fn primary_button(ui: &mut Ui, enabled: bool, label: &str) -> bool {
             v.hovered.weak_bg_fill = hover;
             v.active.weak_bg_fill = active;
             v.inactive.bg_stroke = Stroke::NONE;
-            v.hovered.bg_stroke = Stroke::new(1.0, with_alpha(Color32::WHITE, 0.28));
-            v.active.bg_stroke = Stroke::new(1.0, with_alpha(Color32::WHITE, 0.16));
+            v.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.28));
+            v.active.bg_stroke = Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.16));
             ui.add(egui::Button::new(
                 RichText::new(label).color(Color32::WHITE).strong(),
             ))
@@ -471,7 +471,7 @@ pub fn ambient(ui: &Ui, time: f32) {
         for i in 0..10 {
             let a = (10 - i) as f32 / 10.0;
             let line_color = with_alpha(teal, 0.012 * a);
-            p.hline(rect.x_range(), top.top() + i as f32 * 6.0, Stroke::new(6.0, line_color));
+            p.hline(rect.x_range(), top.top() + i as f32 * 6.0, Stroke::new(6.0_f32, line_color));
         }
     }
 }
@@ -535,7 +535,7 @@ pub fn network(ui: &mut Ui, time: f32) {
         let start = *pos + dir * 15.0;
         let end = c - dir * 45.0;
         let pulse = 0.22 + 0.08 * (t * 1.6 + phase).sin();
-        p.line_segment([start, end], Stroke::new(1.6, color.gamma_multiply(pulse)));
+        p.line_segment([start, end], Stroke::new(1.6_f32, color.gamma_multiply(pulse)));
         for k in 0..2 {
             let progress = (t * 0.42 + k as f32 * 0.5 + phase * 0.13).fract();
             let alpha = (std::f32::consts::PI * progress).sin();
@@ -556,7 +556,7 @@ pub fn network(ui: &mut Ui, time: f32) {
         p.circle_stroke(
             *pos,
             12.0 + pulse * 2.5,
-            Stroke::new(1.4, color.gamma_multiply(0.35 + 0.35 * pulse)),
+            Stroke::new(1.4_f32, color.gamma_multiply(0.35 + 0.35 * pulse)),
         );
         p.circle_filled(*pos, 5.0, *color);
     }
@@ -567,7 +567,7 @@ pub fn network(ui: &mut Ui, time: f32) {
         p.circle_stroke(
             c,
             41.0 + phase * 44.0,
-            Stroke::new(1.6, teal.gamma_multiply((1.0 - phase) * 0.42)),
+            Stroke::new(1.6_f32, teal.gamma_multiply((1.0 - phase) * 0.42)),
         );
     }
     glow(&p, c, 80.0 + breathe * 10.0, blue_c, 0.20 + 0.10 * breathe);
@@ -584,14 +584,14 @@ pub fn network(ui: &mut Ui, time: f32) {
             }
             let _ = p.add(egui::Shape::line(
                 pts,
-                Stroke::new(2.0, color.gamma_multiply(base_alpha)),
+                Stroke::new(2.0_f32, color.gamma_multiply(base_alpha)),
             ));
         }
     }
 
     let hub = c + vec2(0.0, (t * 1.3).sin() * 1.6);
     p.circle_filled(hub, 35.0, if dark { rgb(0x14203a) } else { rgb(0xf4f8ff) });
-    p.circle_stroke(hub, 35.0, Stroke::new(1.5, blue_c.gamma_multiply(0.6)));
+    p.circle_stroke(hub, 35.0, Stroke::new(1.5_f32, blue_c.gamma_multiply(0.6)));
     for (y, color, flip) in [
         (-10.0_f32, rgb(0x7ef5dd), true),
         (10.0_f32, rgb(0x3f7bff), false),
@@ -624,7 +624,7 @@ pub fn terminal_art(ui: &mut Ui, time: f32) {
     p.rect_stroke(
         frame,
         14,
-        Stroke::new(1.0, with_alpha(rgb(0x8be9ff), 0.28)),
+        Stroke::new(1.0_f32, with_alpha(rgb(0x8be9ff), 0.28)),
         egui::StrokeKind::Inside,
     );
     p.rect_filled(
@@ -701,7 +701,7 @@ pub fn activity(ui: &mut Ui, time: f32, label: &str) {
         p.circle_stroke(
             c,
             14.0 + phase * 54.0,
-            Stroke::new(2.0, color.gamma_multiply((1.0 - phase) * 0.55)),
+            Stroke::new(2.0_f32, color.gamma_multiply((1.0 - phase) * 0.55)),
         );
     }
     p.circle_filled(c, 24.0, color.gamma_multiply(0.16));

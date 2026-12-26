@@ -11,23 +11,6 @@ pub enum Change {
     Delete(Rule),
 }
 
-impl Change {
-    pub fn chain(&self) -> &str {
-        match self {
-            Change::Add(rule) | Change::Delete(rule) => &rule.chain,
-            Change::Replace { updated, .. } => &updated.chain,
-        }
-    }
-
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Change::Add(_) => "add",
-            Change::Replace { .. } => "replace",
-            Change::Delete(_) => "delete",
-        }
-    }
-}
-
 /// Identifies a loaded rule by its position in the snapshot and its exact full spec.
 pub fn key(rule: &Rule) -> String {
     format!("{}\u{1f}{}\u{1f}{}", rule.chain, rule.number, rule.spec)

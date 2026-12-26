@@ -291,7 +291,10 @@ mod tests {
             assert!(original.full_preview().contains("os="));
             assert!(original.full_preview().contains("iptables -t nat -S"));
             assert!(original.command().starts_with("sudo -n /bin/sh -ec "));
-            assert!(original.command().contains("StrictHostKeyChecking=no") == false);
+            assert!(!original
+                .args
+                .iter()
+                .any(|a| a.contains("StrictHostKeyChecking=no")));
         }
     }
 

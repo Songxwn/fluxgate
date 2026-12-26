@@ -180,10 +180,6 @@ impl Shell {
         self.parser.screen().contents()
     }
 
-    pub fn bell_count(&self) -> usize {
-        self.parser.screen().audible_bell_count() + self.parser.screen().visual_bell_count()
-    }
-
     fn reset_scroll(&mut self) {
         if self.scroll != 0 {
             self.scroll = 0;
@@ -423,7 +419,7 @@ impl Shell {
                     painter.rect_stroke(
                         crect,
                         1,
-                        Stroke::new(1.0, accent.gamma_multiply(0.8)),
+                        Stroke::new(1.0_f32, accent.gamma_multiply(0.8)),
                         StrokeKind::Inside,
                     );
                 }
