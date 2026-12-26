@@ -756,53 +756,40 @@ fn sanitize_terminal_stream(raw: &[u8]) -> String {
     out
 }
 
-/// Finds a line that consists solely of `marker` (ignoring surrounding whitespace).
-/// Returns `(line_start, after_line_end)` byte offsets in `text`.
-fn find_exact_line(text: &str, marker: &str) -> Option<(usize, usize)> {
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        if line.trim() == marker {
-            return Some((offset, offset + line.len()));
-        }
-        offset += line.len();
-    }
-    None
-}
-
-/// Finds an end-marker line such as `__FLUXGATE_END_x__ 0` and parses the exit code.
-fn find_end_line(text: &str, end: &str) -> Option<(usize, usize, i32)> {
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(end) {
-            let separated = rest.is_empty()
-                || rest
-                    .chars()
-                    .next()
-                    .map(|c| c.is_whitespace())
-                    .unwrap_or(false);
-            if separated {
-                if let Some(code) = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|token| token.parse::<i32>().ok())
-                {
-                    return Some((offset, offset + line.len(), code));
-                }
+/// Finds an end marker such as `__FLUXGATE_END_x__ 0` anywhere in the stream and parses
+/// its exit code. ConPTY can join echoed prompt text and marker output on one line, so
+/// substring matching is used; the echoed epilogue only contains split marker pieces.
+fn find_end_marker(text: &str, end: &str) -> Option<(usize, usize, i32)> {
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(end) {
+        let start = from + offset;
+        let after = start + end.len();
+        let rest = &text[after..];
+        let trimmed = rest.trim_start();
+        // The marker is followed by a space and the decimal exit code.
+        let code_text: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if !code_text.is_empty() {
+            if let Ok(code) = code_text.parse::<i32>() {
+                return Some((start, after, code));
             }
         }
-        offset += line.len();
+        from = after;
     }
     None
 }
 
-/// Extracts clean output and the exit code between the real begin and end markers.
+/// Extracts clean output and the exit code between the begin and end markers. The echoed
+/// command never contains a complete marker (it is assembled from split pieces), so the
+/// first full marker occurrence is always the real output marker.
 fn extract_completed(text: &str, begin: &str, end: &str) -> Option<(String, i32)> {
-    let (_, after_begin) = find_exact_line(text, begin)?;
+    let begin_start = text.find(begin)?;
+    let after_begin = begin_start + begin.len();
     let tail = &text[after_begin..];
-    let (end_start, _, exit_code) = find_end_line(tail, end)?;
-    let output = tail[..end_start].trim_matches('\n').to_owned();
-    Some((output, exit_code))
+    let (end_start, _, exit_code) = find_end_marker(tail, end)?;
+    Some((tail[..end_start].trim().to_owned(), exit_code))
 }
 
 fn ssh_program() -> String {
@@ -1073,6 +1060,15 @@ mod tests {
         );
         assert!(!output.contains("__FLUXGATE_"));
 
+        // ConPTY may glue the echoed command and the marker output onto one line.
+        let echoed =
+            "printf '\\n\\033[38;5;80m__FLUXGATE_B%s__\\033[0m\\n' \"EGIN_ab12cd34\"";
+        assert!(!echoed.contains(begin));
+        let glued = format!("{echoed}{begin}\r\nFLUXGATE:debian\r\n{end} 0\r\n");
+        let (output, code) =
+            extract_completed(&sanitize_terminal_stream(glued.as_bytes()), begin, end).unwrap();
+        assert_eq!((output.as_str(), code), ("FLUXGATE:debian", 0));
+
         // A failed command keeps its error output and exit code.
         let failed = format!(
             "{begin}\r\nsudo: a password is required\r\n{end} 1\r\n"
@@ -1082,15 +1078,16 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(output, "sudo: a password is required");
 
+        // The end marker also works when glued to the last output line without a newline.
+        let glued_end = format!("{begin}\r\ntrailing output{end} 200\r\n");
+        let (output, code) =
+            extract_completed(&sanitize_terminal_stream(glued_end.as_bytes()), begin, end)
+                .unwrap();
+        assert_eq!((output.as_str(), code), ("trailing output", 200));
+
         // Until the real end marker arrives nothing is reported.
         let partial = format!("{begin}\r\nstill running\r\n");
         assert!(extract_completed(&sanitize_terminal_stream(partial.as_bytes()), begin, end).is_none());
-        // The echoed setup line contains the split marker pieces, never a complete marker line.
-        assert!(find_exact_line(
-            "stty -echo; printf '\\n__FLUXGATE_B%s__\\n' \"EGIN_ab12cd34\"\n",
-            begin
-        )
-        .is_none());
     }
 
     fn find_bash() -> Option<String> {
