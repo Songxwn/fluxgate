@@ -521,8 +521,9 @@ fn endpoint(addr: &str, port: &str) -> String {
 
 /// Interface pair shown like iptables -L: `in / out` with `*` for any.
 fn interfaces(input: &str, output: &str) -> String {
-    let show = |v: &str| if v.is_empty() { "*" } else { v };
-    format!("{} / {}", show(input), show(output))
+    let input = if input.is_empty() { "*" } else { input };
+    let output = if output.is_empty() { "*" } else { output };
+    format!("{input} / {output}")
 }
 
 /// One "packets / bytes" cell from `iptables -L -vn --line`, with the raw view as tooltip.
