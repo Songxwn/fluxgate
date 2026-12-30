@@ -1,4 +1,4 @@
-use crate::rules::{self, Rule};
+use crate::rules::Rule;
 
 pub const MAX_CHANGES: usize = 200;
 /// Commands are typed directly into an interactive terminal. Terminals are in canonical
@@ -369,6 +369,7 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::pairs::{build_pair, PairForm};
+    use crate::rules;
 
     const PAIR_EXAMPLE: &str = "-P PREROUTING ACCEPT\n-P POSTROUTING ACCEPT\n\
 -A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307\n\

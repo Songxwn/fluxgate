@@ -328,9 +328,53 @@ fn main() -> eframe::Result {
             install_fonts(ctx);
             let prefs = Preferences::load();
             prefs.apply(ctx);
+            if std::env::args().any(|a| a == "--demo") {
+                return Ok(Box::new(demo_desk(prefs)));
+            }
             Ok(Box::new(Desk::new(Sessions::load(), prefs)))
         }),
     )
+}
+
+fn demo_desk(prefs: Preferences) -> Desk {
+    const SPEC: &str = "-P PREROUTING ACCEPT\n-P POSTROUTING ACCEPT\n\
+-A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307\n\
+-A PREROUTING -s 103.236.56.210/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51002 -j DNAT --to-destination 172.29.10.247:2308\n\
+-A PREROUTING -p tcp -m tcp --dport 8443 -j DNAT --to-destination 10.20.0.11:8443\n\
+-A POSTROUTING -s 103.236.56.202/32 -d 172.29.10.246/32 -p tcp -m tcp --dport 2307 -j SNAT --to-source 192.168.252.114\n\
+-A POSTROUTING -s 103.236.56.210/32 -d 172.29.10.247/32 -p tcp -m tcp --dport 2308 -j SNAT --to-source 192.168.252.115\n\
+-A POSTROUTING -s 10.20.0.0/24 -o eth0 -j SNAT --to-source 203.0.113.10\n\
+-A POSTROUTING -j MASQUERADE\n";
+    const LISTING: &str = "Chain PREROUTING (policy ACCEPT 138 packets, 9020 bytes)\n\
+num   pkts bytes target     prot opt in     out     source               destination\n\
+1      120  7200 DNAT       tcp  --  eth0   *       103.236.56.202/32    122.9.62.176/32      tcp dpt:51001 to:172.29.10.246:2307\n\
+2       18  1080 DNAT       tcp  --  eth1   *       103.236.56.210/32    122.9.62.176/32      tcp dpt:51002 to:172.29.10.247:2308\n\
+3        0     0 DNAT       tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:8443 to:10.20.0.11:8443\n\
+\n\
+Chain POSTROUTING (policy ACCEPT 55 packets, 3300 bytes)\n\
+num   pkts bytes target     prot opt in     out     source               destination\n\
+1      119  7140 SNAT       tcp  --  *      eth0    103.236.56.202/32    172.29.10.246/32     tcp dpt:2307 to:192.168.252.114\n\
+2       17  1020 SNAT       tcp  --  *      eth0    103.236.56.210/32    172.29.10.247/32     tcp dpt:2308 to:192.168.252.115\n\
+3        9   540 SNAT       all  --  *      eth0    10.20.0.0/24         0.0.0.0/0            to:203.0.113.10\n\
+4        0     0 MASQUERADE all  --  *      eth0    0.0.0.0/0            0.0.0.0/0\n";
+    let mut desk = Desk::new(Sessions::default(), prefs);
+    desk.conn.host = "jms.example.com".into();
+    desk.conn.user = "alice".into();
+    desk.conn.port = "2222".into();
+    desk.conn.auth = Auth::Password;
+    desk.apply_result(
+        Task::Read,
+        Ok(ExecOutcome {
+            outputs: vec![LISTING.to_string(), SPEC.to_string()],
+        }),
+    );
+    desk.status = "演示模式：示例规则仅保存在内存中，不会连接任何服务器。".into();
+    match std::env::var("FLUXGATE_DEMO_VIEW").as_deref() {
+        Ok("export") => desk.export_open = true,
+        Ok("shell") => desk.workspace = 1,
+        _ => {}
+    }
+    desk
 }
 
 fn install_fonts(ctx: &egui::Context) {
