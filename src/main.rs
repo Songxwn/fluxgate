@@ -35,6 +35,83 @@ mod tests {
         desk
     }
 
+    const READ_LISTING: &str = "Chain PREROUTING (policy ACCEPT 1 packets, 60 bytes)\n\
+num   pkts bytes target     prot opt in     out     source               destination\n\
+1        3   180 DNAT       tcp  --  eth0   *       103.236.56.202/32    122.9.62.176/32      tcp dpt:51001 to:172.29.10.246:2307\n\
+\n\
+Chain POSTROUTING (policy ACCEPT 0 packets, 0 bytes)\n\
+num   pkts bytes target     prot opt in     out     source               destination\n\
+1        2   120 SNAT       tcp  --  *      eth0    103.236.56.202/32    172.29.10.246/32     tcp dpt:2307 to:192.168.252.114\n";
+
+    const READ_SPEC: &str = "-P PREROUTING ACCEPT\n-P POSTROUTING ACCEPT\n\
+-A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307\n\
+-A POSTROUTING -s 103.236.56.202/32 -d 172.29.10.246/32 -p tcp -m tcp --dport 2307 -j SNAT --to-source 192.168.252.114\n";
+
+    #[test]
+    fn reading_runs_view_then_spec_commands_and_builds_stats_and_export() {
+        let mut desk = Desk::new(Sessions::default(), Preferences::default());
+        desk.conn.host = "203.0.113.10".into();
+        desk.conn.user = "ops".into();
+        desk.prepare_read();
+        let (task, request) = desk.pending.as_ref().expect("read confirmation must be prepared");
+        assert_eq!(*task, Task::Read);
+        assert_eq!(
+            request.commands().to_vec(),
+            vec![
+                "sudo iptables -t nat -L -vn --line".to_string(),
+                "sudo iptables -t nat -S".to_string(),
+            ]
+        );
+        assert_eq!(
+            request.preview(),
+            "sudo iptables -t nat -L -vn --line\nsudo iptables -t nat -S"
+        );
+        desk.pending = None;
+
+        let outcome = ExecOutcome {
+            outputs: vec![READ_LISTING.into(), READ_SPEC.into()],
+        };
+        desk.apply_result(Task::Read, Ok(outcome));
+        assert!(desk.loaded && !desk.failed, "{}", desk.status);
+        assert_eq!(desk.rows.len(), 2);
+        assert_eq!(find_pairs(&desk.rows), vec![(0, 1)]);
+
+        let dnat = desk.stats.stat("PREROUTING", 1).expect("DNAT counters");
+        assert_eq!((dnat.pkts.as_str(), dnat.bytes.as_str()), ("3", "180"));
+        assert_eq!(dnat.input, "eth0");
+        assert!(dnat.options.contains("to:172.29.10.246:2307"));
+        let snat = desk.stats.stat("POSTROUTING", 1).expect("SNAT counters");
+        assert_eq!((snat.pkts.as_str(), snat.output.as_str()), ("2", "eth0"));
+        assert!(desk.stats.stat("PREROUTING", 9).is_none());
+
+        let text = desk.export_text();
+        assert!(text.contains("sudo iptables -t nat -P PREROUTING ACCEPT"), "{text}");
+        assert!(text.contains("sudo iptables -t nat -P POSTROUTING ACCEPT"), "{text}");
+        assert!(text.contains("sudo iptables -t nat -A PREROUTING -s 103.236.56.202/32 -d 122.9.62.176/32 -p tcp -m tcp --dport 51001 -j DNAT --to-destination 172.29.10.246:2307"), "{text}");
+        assert!(text.contains("sudo iptables -t nat -A POSTROUTING -s 103.236.56.202/32 -d 172.29.10.246/32 -p tcp -m tcp --dport 2307 -j SNAT --to-source 192.168.252.114"), "{text}");
+        // Every non-header export line is a direct sudo iptables command.
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            assert!(line.is_empty() || line.starts_with("sudo iptables -t nat "), "{line}");
+        }
+
+        // The list renders the paired rule with counters and interfaces, and the export view
+        // renders the generated commands.
+        let ctx = egui::Context::default();
+        desk.prefs.apply(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desk.list_ui(ui, 0.0);
+            });
+        });
+        desk.export_open = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                desk.export_ui(ui);
+            });
+        });
+        assert!(desk.export_open, "export view must stay open without user input");
+    }
+
     #[test]
     fn staged_edits_build_direct_sudo_commands() {
         let mut desk = loaded_desk();
@@ -298,6 +375,11 @@ struct Desk {
     system: Option<System>,
     chains: Vec<String>,
     rows: Vec<Rule>,
+    /// Counters and raw option text from the `-L -vn --line` view, matched to rules by chain+number.
+    stats: rules::Listing,
+    /// Raw `iptables -S` dump used for exporting configuration commands.
+    dump: String,
+    export_open: bool,
     search: String,
     filter_target: u8,
     filter_chain: String,
@@ -339,6 +421,9 @@ impl Desk {
             system: None,
             chains: Vec::new(),
             rows: Vec::new(),
+            stats: rules::Listing::default(),
+            dump: String::new(),
+            export_open: false,
             search: String::new(),
             filter_target: 0,
             filter_chain: String::new(),
@@ -434,6 +519,55 @@ fn endpoint(addr: &str, port: &str) -> String {
     text
 }
 
+/// Interface pair shown like iptables -L: `in / out` with `*` for any.
+fn interfaces(input: &str, output: &str) -> String {
+    let show = |v: &str| if v.is_empty() { "*" } else { v };
+    format!("{} / {}", show(input), show(output))
+}
+
+/// One "packets / bytes" cell from `iptables -L -vn --line`, with the raw view as tooltip.
+fn statistic(ui: &mut Ui, stat: Option<&rules::RowStat>) {
+    match stat {
+        Some(s) => {
+            let text = format!("{} / {}", s.pkts, s.bytes);
+            let mut hover = format!(
+                "pkts {} · bytes {}\nprot {} · opt {}\nin {} · out {}\n{} → {}",
+                s.pkts, s.bytes, s.proto, s.opt, s.input, s.output, s.source, s.destination
+            );
+            if !s.options.is_empty() {
+                hover.push('\n');
+                hover.push_str(&s.options);
+            }
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_text(hover);
+        }
+        None => {
+            ui.weak("—");
+        }
+    }
+}
+
+fn sanitize_file_part(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "host".into()
+    } else {
+        cleaned
+    }
+}
+
 fn target_color(ui: &Ui, target: &str) -> Color32 {
     match target {
         "SNAT" => accent(ui),
@@ -460,6 +594,8 @@ impl Desk {
             2
         } else if self.draft.is_some() || self.pair_draft.is_some() {
             5
+        } else if self.export_open {
+            8
         } else {
             6
         }
@@ -471,6 +607,9 @@ impl Desk {
         self.stale = false;
         self.chains.clear();
         self.rows.clear();
+        self.stats = rules::Listing::default();
+        self.dump.clear();
+        self.export_open = false;
         self.draft = None;
         self.pair_draft = None;
         self.batch.clear();
@@ -529,12 +668,12 @@ impl Desk {
     }
 
     fn prepare_read(&mut self) {
-        self.prepare(Task::Read, vec![rules::read(self.table)]);
+        self.prepare(Task::Read, rules::read(self.table));
     }
 
     fn prepare_save(&mut self) {
         if let Some(system) = self.system {
-            self.prepare(Task::Save, vec![system.save_command()]);
+            self.prepare(Task::Save, vec![system.save_command().to_owned()]);
         }
     }
 
@@ -601,14 +740,10 @@ impl Desk {
         }
     }
 
-    /// Turns a finished shell execution into the same result shape the rule parser expects.
+    /// Turns a finished shell execution into the workbench result.
     fn finish_shell(&mut self, task: Task, outcome: Result<ExecOutcome, String>) {
-        let decoded = match outcome {
-            Ok(out) => Ok((out.output, String::new())),
-            Err(e) => Err(e),
-        };
-        let success = decoded.is_ok();
-        self.apply_result(task, decoded);
+        let success = outcome.is_ok();
+        self.apply_result(task, outcome);
         if success {
             // Show the loaded/updated rule table immediately; the terminal output remains
             // available in the interactive Shell tab.
@@ -617,13 +752,21 @@ impl Desk {
         }
     }
 
-    fn apply_result(&mut self, task: Task, output: Result<(String, String), String>) {
+    fn apply_result(&mut self, task: Task, output: Result<ExecOutcome, String>) {
         let l = self.prefs;
         match task {
             Task::Read => match output {
-                Ok((stdout, _stderr)) => {
-                    let normalized = stdout.replace("\r\n", "\n");
-                    let parsed = rules::parse_s_output(&normalized);
+                Ok(out) => {
+                    // Command 1 is the `-L -vn --line` table view; command 2 is the `-S` spec dump.
+                    let listing_text = out.outputs.first().cloned().unwrap_or_default();
+                    let dump_text = out
+                        .outputs
+                        .get(1)
+                        .cloned()
+                        .unwrap_or_default()
+                        .replace("\r\n", "\n");
+                    let listing = rules::parse_listing(&listing_text);
+                    let parsed = rules::parse_s_output(&dump_text);
                     let previous_chain_filter = self.filter_chain.clone();
                     let previous_system = self.system;
                     self.clear_rules();
@@ -640,6 +783,8 @@ impl Desk {
                             self.system = previous_system;
                             self.chains = chains;
                             self.rows = rows;
+                            self.stats = listing;
+                            self.dump = dump_text;
                             self.loaded = true;
                             self.failed = false;
                             self.error.clear();
@@ -682,16 +827,23 @@ impl Desk {
                 }
             }
             Task::Save => match output {
-                Ok((_stdout, stderr)) => {
+                Ok(out) => {
                     self.failed = false;
                     let path = self
                         .system
                         .map(|s| s.path().to_owned())
                         .unwrap_or_else(|| "/etc/iptables/rules.v4".into());
-                    self.status = if l.english {
-                        format!("Saved all IPv4 tables to {path}  {stderr}").trim().to_owned()
+                    let base = if l.english {
+                        format!("Persistence command finished for {path}")
                     } else {
-                        format!("已保存全部 IPv4 表：{path}  {stderr}").trim().to_owned()
+                        format!("持久化保存命令已执行：{path}")
+                    };
+                    let detail = out.output();
+                    let detail = detail.trim();
+                    self.status = if detail.is_empty() {
+                        base
+                    } else {
+                        format!("{base}  {detail}")
                     };
                 }
                 Err(e) => {
@@ -861,8 +1013,8 @@ impl Desk {
                         .fill(rgb(0x3d6df2)),
                 )
                 .on_hover_text(l.t(
-                    "读取远端规则：在交互 Shell 中直接输入 sudo iptables -t <表> -S，确认后执行。",
-                    "Load remote rules by typing sudo iptables -t <table> -S directly into the interactive Shell after confirmation.",
+                    "读取远端规则：在交互 Shell 中直接输入 sudo iptables -t <表> -L -vn --line 查看表格（含计数与序号），以及 sudo iptables -t <表> -S 获取精确规则；确认后执行。",
+                    "Load remote rules by typing sudo iptables -t <table> -L -vn --line (table view with counters and line numbers) and sudo iptables -t <table> -S (exact specs) directly into the interactive Shell after confirmation.",
                 ))
                 .clicked()
             {
@@ -904,16 +1056,16 @@ impl Desk {
             self.start_terminal(ui.ctx());
         }
         ui.separator();
-        ui.strong(l.t("持久化 · 全部 IPv4 表", "Persistence · all IPv4 tables"));
+        ui.strong(l.t("持久化保存（全部 IPv4 表）", "Persistence (all IPv4 tables)"));
         ui.weak(l.t(
-            "选择服务器系统格式；保存时会直接输入 sudo iptables-save 命令。",
-            "Choose the server's OS format; saving types a direct sudo iptables-save command.",
+            "选择服务器系统，保存时会在交互 Shell 中直接输入对应的 sudo 命令。",
+            "Choose the server OS; saving types the matching sudo command into the interactive Shell.",
         ));
         for system in [System::Debian, System::CentOS] {
             ui.radio_value(&mut self.system, Some(system), system.label());
         }
         if let Some(system) = self.system {
-            ui.monospace(system.path());
+            ui.monospace(system.save_command());
         }
         let can_save = self.system.is_some() && self.loaded;
         if ui
@@ -923,8 +1075,8 @@ impl Desk {
                     .min_size(egui::vec2(ui.available_width(), 34.)),
             )
             .on_hover_text(l.t(
-                "在交互 Shell 中直接输入 sudo iptables-save | sudo tee <路径> > /dev/null，执行前需要确认；如 sudo 要求密码请在终端输入。",
-                "Types sudo iptables-save | sudo tee <path> > /dev/null directly into the interactive Shell after confirmation. Enter the sudo password in the terminal if asked.",
+                "Debian 11+ 输入 sudo netfilter-persistent save；RHEL 7+ 输入 sudo service iptables save。执行前需要确认；如 sudo 要求密码请在终端输入。",
+                "Types sudo netfilter-persistent save on Debian 11+ or sudo service iptables save on RHEL 7+ into the interactive Shell after confirmation. Enter the sudo password in the terminal if asked.",
             ))
             .clicked()
         {
@@ -1488,6 +1640,24 @@ impl Desk {
                     self.open_new("");
                 }
             });
+            let can_export = self.loaded && !self.stale && !self.dump.is_empty();
+            ui.separator();
+            if ui
+                .add_enabled(
+                    can_export,
+                    egui::Button::new(
+                        RichText::new(l.t("导出配置命令", "Export commands")).strong(),
+                    ),
+                )
+                .on_hover_text(l.t(
+                    "把当前读取到的表导出为可复制的 sudo iptables 配置命令（逐行可直接输入执行）",
+                    "Export the loaded table as direct sudo iptables configuration commands",
+                ))
+                .clicked()
+            {
+                self.export_open = true;
+                self.view_seen = u8::MAX;
+            }
             if !self.rows.is_empty() {
                 ui.separator();
                 let search = ui.add(
@@ -1646,8 +1816,10 @@ impl Desk {
                         for h in [
                             l.t("操作", "Actions"),
                             l.t("链 / 序号", "Chain / #"),
+                            l.t("包 / 字节", "Pkts / bytes"),
                             l.t("动作", "Target"),
                             l.t("协议", "Proto"),
+                            l.t("入 / 出", "In / Out"),
                             l.t("源 / 端口", "Source / port"),
                             l.t("目的 / 端口", "Destination / port"),
                             l.t("转换至", "Translate to"),
@@ -1743,6 +1915,10 @@ impl Desk {
                                         ui.colored_label(warn(ui), RichText::new(l.t("待修改", "edited")).size(11.5).strong());
                                     }
                                 });
+                                ui.vertical(|ui| {
+                                    statistic(ui, self.stats.stat(&r.chain, r.number));
+                                    statistic(ui, self.stats.stat(&snat.chain, snat.number));
+                                });
                                 ui.horizontal(|ui| {
                                     badge(ui, "DNAT", target_color(ui, "DNAT"));
                                     badge(ui, "SNAT", target_color(ui, "SNAT"));
@@ -1751,6 +1927,10 @@ impl Desk {
                                     l.t("全部", "all")
                                 } else {
                                     shown_dnat.proto.as_str()
+                                });
+                                ui.vertical(|ui| {
+                                    ui.monospace(interfaces(&shown_dnat.input, &shown_dnat.output));
+                                    ui.monospace(interfaces(&shown_snat.input, &shown_snat.output));
                                 });
                                 ui.monospace(endpoint(&shown_dnat.src, &shown_dnat.sport));
                                 ui.monospace(endpoint(&shown_dnat.dst, &shown_dnat.dport));
@@ -1828,6 +2008,7 @@ impl Desk {
                                     ui.colored_label(warn(ui), RichText::new(l.t("待修改", "edited")).size(11.5).strong());
                                 }
                             });
+                            statistic(ui, self.stats.stat(&r.chain, r.number));
                             let tgt = if r.target.is_empty() {
                                 "CUSTOM"
                             } else {
@@ -1839,6 +2020,7 @@ impl Desk {
                             } else {
                                 shown.proto.as_str()
                             });
+                            ui.monospace(interfaces(&shown.input, &shown.output));
                             ui.monospace(endpoint(&shown.src, &shown.sport));
                             ui.monospace(endpoint(&shown.dst, &shown.dport));
                             let to_text = if shown.to.is_empty() {
@@ -2467,8 +2649,8 @@ impl Desk {
             match task {
                 Task::Read => {
                     ui.label(l.t(
-                        "直接输入 sudo iptables -t <表> -S 读取当前规则表，不修改服务器；如 sudo 要求密码请在终端输入。",
-                        "Types sudo iptables -t <table> -S to read the current table without changing anything. Enter the sudo password in the terminal if asked.",
+                        "直接输入 sudo iptables -t <表> -L -vn --line 查看当前表（数据包 / 字节计数、行号），并输入 sudo iptables -t <表> -S 获取用于编辑和导出的精确规则；不修改服务器。如 sudo 要求密码请在终端输入。",
+                        "Types sudo iptables -t <table> -L -vn --line for the table view (packet/byte counters, line numbers) and sudo iptables -t <table> -S for exact rule specs used by editing and export. Nothing is changed. Enter the sudo password in the terminal if asked.",
                     ));
                     if !self.batch.is_empty() {
                         egui::Frame::new()
@@ -2487,15 +2669,15 @@ impl Desk {
                 }
                 Task::Save => {
                     ui.label(l.t(
-                        "直接输入 sudo iptables-save 命令，把运行中的全部 IPv4 表写入系统持久化文件；不会清空规则。如 sudo 要求密码请在终端输入。",
-                        "Types a direct sudo iptables-save command to write all live IPv4 tables to the system persistence file. Nothing is flushed. Enter the sudo password in the terminal if asked.",
+                        "直接输入持久化保存命令：Debian 11+ 为 sudo netfilter-persistent save，RHEL 7+ 为 sudo service iptables save。如 sudo 要求密码请在终端输入。",
+                        "Types the persistence command directly: sudo netfilter-persistent save on Debian 11+, sudo service iptables save on RHEL 7+. Enter the sudo password in the terminal if asked.",
                     ));
                     if let Some(system) = self.system {
                         ui.add_space(2.);
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(system.label());
                             ui.colored_label(blue(ui), "→");
-                            ui.monospace(system.path());
+                            ui.monospace(system.save_command());
                         });
                     }
                 }
@@ -2634,6 +2816,147 @@ impl Desk {
             self.failed = false;
         }
     }
+
+    // ------------------------------------------------------------------ configuration export
+
+    fn export_text(&self) -> String {
+        let l = self.prefs;
+        let commands = rules::export_commands(self.table, &self.dump);
+        let mut text = String::new();
+        text.push_str(l.t(
+            "# FluxGate iptables 配置命令导出\n",
+            "# FluxGate iptables configuration command export\n",
+        ));
+        text.push_str(&format!(
+            "{} {}@{}:{}  {}={}  {}\n",
+            l.t("# 目标主机:", "# Host:"),
+            self.conn.user,
+            self.conn.host,
+            self.conn.port,
+            l.t("表", "table"),
+            self.table,
+            if l.english {
+                format!("rules={}", self.rows.len())
+            } else {
+                format!("规则数={}", self.rows.len())
+            }
+        ));
+        text.push_str(l.t(
+            "# 逐行在目标主机 shell 中执行可重新添加以下链与规则（只追加，不清空现有规则）。\n",
+            "# Run these lines on the target host to re-add the chains and rules below (append only; nothing is flushed).\n",
+        ));
+        text.push('\n');
+        for command in commands {
+            text.push_str(&command);
+            text.push('\n');
+        }
+        text
+    }
+
+    fn export_ui(&mut self, ui: &mut Ui) {
+        let l = self.prefs;
+        let text = self.export_text();
+        let mut close = false;
+        let mut copy = false;
+        let mut save = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(
+                RichText::new(l.t("导出配置命令", "Export configuration commands"))
+                    .size(24.)
+                    .strong(),
+            );
+            ui.add_space(4.);
+            pill(
+                ui,
+                format!("{} · {}", self.table, l.t("全部链与规则", "all chains and rules")),
+                blue(ui),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(l.t("返回列表", "Back to list")).clicked() {
+                    close = true;
+                }
+                if ui.button(l.t("保存为文件…", "Save to file…")).clicked() {
+                    save = true;
+                }
+                if ui
+                    .button(RichText::new(l.t("复制全部", "Copy all")).strong())
+                    .clicked()
+                {
+                    copy = true;
+                }
+            });
+        });
+        ui.add_space(4.);
+        ui.label(l.t(
+            "以下命令由当前读取到的规则表生成，每行都是可直接输入的 sudo iptables -t <表> 命令。按顺序逐行执行，可重新创建表中的链与规则（只追加，不会清空现有规则）。",
+            "Generated from the loaded table. Every line is a direct sudo iptables -t <table> command; running the lines in order re-creates the chains and rules (append only, nothing is flushed).",
+        ));
+        ui.weak(l.t(
+            "导出内容不会自动执行；可复制后粘贴到交互 Shell，或保存为脚本文件。",
+            "Nothing is executed automatically; copy the commands into the interactive Shell or save them as a script.",
+        ));
+        ui.add_space(6.);
+        egui::Frame::new()
+            .fill(rgb(0x081120))
+            .stroke(Stroke::new(1.0_f32, with_alpha(rgb(0x8be9ff), 0.22)))
+            .corner_radius(10)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::both()
+                    .id_salt("export-text")
+                    .max_height((ui.available_height() - 12.0).max(120.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&text).monospace().color(rgb(0xd9e9ff)),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+            });
+        if copy {
+            ui.ctx().copy_text(text.clone());
+            self.failed = false;
+            self.status = l
+                .t("已复制导出的配置命令。", "Exported commands copied.")
+                .into();
+        }
+        if save {
+            let name = format!(
+                "fluxgate-{}-{}.txt",
+                self.table,
+                sanitize_file_part(&self.conn.host)
+            );
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title(l.t("保存配置命令", "Save configuration commands"))
+                .set_file_name(&name)
+                .save_file()
+            {
+                match std::fs::write(&path, text.as_bytes()) {
+                    Ok(()) => {
+                        self.failed = false;
+                        self.status = format!(
+                            "{}{}",
+                            l.t("已保存配置命令：", "Saved configuration commands: "),
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.failed = true;
+                        self.status = format!(
+                            "{}: {e}",
+                            l.t("保存配置文件失败", "Could not save the file")
+                        );
+                    }
+                }
+            }
+        }
+        if close {
+            self.export_open = false;
+            self.view_seen = u8::MAX;
+        }
+    }
 }
 
 impl eframe::App for Desk {
@@ -2745,7 +3068,8 @@ impl eframe::App for Desk {
                     self.pending.is_none()
                         && self.exec_task.is_none()
                         && self.draft.is_none()
-                        && self.pair_draft.is_none(),
+                        && self.pair_draft.is_none()
+                        && !self.export_open,
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("sidebar-scroll")
@@ -2791,6 +3115,10 @@ impl eframe::App for Desk {
                     }
                     if self.draft.is_some() {
                         self.editor_ui(ui);
+                        return;
+                    }
+                    if self.export_open {
+                        self.export_ui(ui);
                         return;
                     }
                     self.list_ui(ui, time);

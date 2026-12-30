@@ -864,4 +864,12 @@ const MESSAGES: &[(&str, &str)] = &[
         "连接信息已变更，请点击「连接 SSH」重新登录后再读取规则。",
         "Connection settings changed. Connect SSH again, complete login, then load the rules.",
     ),
+    (
+        "已复制导出的配置命令。",
+        "Exported commands copied.",
+    ),
+    ("已保存配置命令：", "Saved configuration commands: "),
+    ("保存配置文件失败", "Could not save the file"),
+    ("持久化保存命令已执行：", "Persistence command finished for "),
+    ("已保存全部 IPv4 表：", "Saved all IPv4 tables: "),
 ];

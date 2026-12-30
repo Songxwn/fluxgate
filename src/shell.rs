@@ -24,7 +24,15 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Result of direct sudo commands executed inside the interactive shell session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecOutcome {
-    pub output: String,
+    /// Captured output for each typed command, in the order the commands were sent.
+    pub outputs: Vec<String>,
+}
+
+impl ExecOutcome {
+    /// All outputs joined by a newline (used by single-command operations).
+    pub fn output(&self) -> String {
+        self.outputs.join("\n")
+    }
 }
 
 struct Capture {
@@ -35,7 +43,7 @@ struct Capture {
     next: usize,
     raw: Vec<u8>,
     started: Instant,
-    collected: String,
+    outputs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,7 +236,7 @@ impl Shell {
             next: 0,
             raw: Vec::new(),
             started: Instant::now(),
-            collected: String::new(),
+            outputs: Vec::new(),
         });
         self.send_current_command();
         Ok(())
@@ -334,7 +342,7 @@ impl Shell {
     fn advance_capture(&mut self) {
         enum Action {
             Wait,
-            Next(String),
+            Next(Vec<String>),
             Finish(Result<ExecOutcome, String>),
             Abort { message: String, interrupt: bool },
         }
@@ -365,11 +373,12 @@ impl Shell {
                                 interrupt: false,
                             };
                         } else {
-                            let collected = append_output(&cap.collected, &output);
+                            let mut outputs = cap.outputs.clone();
+                            outputs.push(output);
                             if is_last {
-                                action = Action::Finish(Ok(ExecOutcome { output: collected }));
+                                action = Action::Finish(Ok(ExecOutcome { outputs }));
                             } else {
-                                action = Action::Next(collected);
+                                action = Action::Next(outputs);
                             }
                         }
                     }
@@ -385,9 +394,9 @@ impl Shell {
         };
         match action {
             Action::Wait => {}
-            Action::Next(collected) => {
+            Action::Next(outputs) => {
                 if let Some(cap) = self.capture.as_mut() {
-                    cap.collected = collected;
+                    cap.outputs = outputs;
                     cap.next += 1;
                 }
                 self.send_current_command();
@@ -865,16 +874,6 @@ fn output_looks_failed(output: &str) -> bool {
     })
 }
 
-fn append_output(existing: &str, new: &str) -> String {
-    let new = new.trim();
-    if new.is_empty() {
-        existing.to_owned()
-    } else if existing.is_empty() {
-        new.to_owned()
-    } else {
-        format!("{existing}\n{new}")
-    }
-}
 fn ssh_program() -> String {
     // Prefer the inbox OpenSSH client so the app also works when launched from Explorer.
     #[cfg(windows)]
@@ -1204,9 +1203,6 @@ mod tests {
         ] {
             assert!(!output_looks_failed(ok), "{ok}");
         }
-        assert_eq!(append_output("first", "second"), "first\nsecond");
-        assert_eq!(append_output("first", ""), "first");
-        assert_eq!(append_output("", "second"), "second");
     }
 
     fn find_bash() -> Option<String> {
@@ -1300,10 +1296,12 @@ mod tests {
         let outcome = wait_for_outcome(&mut shell, Duration::from_secs(25))
             .unwrap_or_else(|| panic!("commands did not finish: {}", debug_screen(&shell)))
             .unwrap_or_else(|e| panic!("commands failed: {e}\n{}", debug_screen(&shell)));
-        assert!(outcome.output.contains("FLUXGATE:test"), "captured: {:?}", outcome.output);
-        assert!(outcome.output.contains("-P PREROUTING ACCEPT"), "captured: {:?}", outcome.output);
-        assert!(outcome.output.contains("second line"), "captured: {:?}", outcome.output);
-        assert!(outcome.output.contains(&long_line), "long line lost: {:?}", outcome.output);
+        // Three commands were typed, so three separate outputs are returned.
+        assert_eq!(outcome.outputs.len(), 3, "outputs: {:?}", outcome.outputs);
+        assert!(outcome.outputs[0].contains("FLUXGATE:test"), "captured: {:?}", outcome.outputs);
+        assert!(outcome.outputs[0].contains("-P PREROUTING ACCEPT"), "captured: {:?}", outcome.outputs);
+        assert!(outcome.outputs[1].contains("second line"), "captured: {:?}", outcome.outputs);
+        assert!(outcome.outputs[2].contains(&long_line), "long line lost: {:?}", outcome.outputs);
         assert!(!shell.is_busy());
 
         // Further confirmed commands reuse the same interactive shell session.
@@ -1313,7 +1311,7 @@ mod tests {
             let outcome = wait_for_outcome(&mut shell, Duration::from_secs(25))
                 .unwrap_or_else(|| panic!("round {round} timed out: {}", debug_screen(&shell)))
                 .unwrap_or_else(|e| panic!("round {round} failed: {e}\n{}", debug_screen(&shell)));
-            assert!(outcome.output.contains(&marker), "round {round}: {:?}", outcome.output);
+            assert!(outcome.output().contains(&marker), "round {round}: {:?}", outcome.outputs);
         }
 
         // A command may stop and wait for the user to type a password (like sudo does).
@@ -1342,7 +1340,7 @@ mod tests {
         let outcome = wait_for_outcome(&mut shell, Duration::from_secs(25))
             .unwrap_or_else(|| panic!("password command timed out: {}", debug_screen(&shell)))
             .unwrap_or_else(|e| panic!("password command failed: {e}\n{}", debug_screen(&shell)));
-        assert!(outcome.output.contains("got:secret"), "captured: {:?}", outcome.output);
+        assert!(outcome.output().contains("got:secret"), "captured: {:?}", outcome.outputs);
         assert!(!shell.is_busy());
 
         // A sudo-style error in the output is reported as a failure and stops the batch.

@@ -266,9 +266,15 @@ mod tests {
             port: "22".into(),
             ..Default::default()
         };
-        let read = c.request(vec![rules::read("nat")]).unwrap();
-        assert_eq!(read.commands(), ["sudo iptables -t nat -S"]);
-        for forbidden in ["-n", "/bin/sh", "<<", "printf", "stty", "sha256sum"] {
+        let read = c.request(rules::read("nat")).unwrap();
+        assert_eq!(
+            read.commands().to_vec(),
+            vec![
+                "sudo iptables -t nat -L -vn --line".to_string(),
+                "sudo iptables -t nat -S".to_string(),
+            ]
+        );
+        for forbidden in ["sudo -n", "/bin/sh", "<<", "printf", "stty", "sha256sum"] {
             assert!(!read.command().contains(forbidden), "{forbidden}");
         }
         let commands = vec![

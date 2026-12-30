@@ -13,6 +13,7 @@
 3. 输入的命令就是直接的 sudo 命令，例如：
 
    ```bash
+   sudo iptables -t nat -L -vn --line
    sudo iptables -t nat -S
    sudo iptables -t nat -R POSTROUTING 2 -s 10.20.8.0/24 -o eth0 -m comment --comment 'db replicas' -j SNAT --to-source 203.0.113.25
    sudo iptables -t nat -D PREROUTING -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.20.0.12:8080
@@ -25,6 +26,27 @@
 6. 如果点击规则操作时还没有活动 Shell，应用会自动打开交互 Shell 并提示先完成登录，登录后再点一次即可。
 
 > 交互 Shell 里**手工输入**的命令直接生效；从规则工作台发出的命令仍会先经过确认页面，再逐行输入同一个 Shell 窗口。若正在输入的命令还在运行（例如等待 sudo 密码），请只输入密码，不要输入其他命令。
+
+## 查看表格：`iptables -L -vn --line`
+
+点击「读取规则」后，依次在交互 Shell 中输入两条命令：
+
+```bash
+sudo iptables -t nat -L -vn --line   # 查看表格：计数、行号、接口与原始选项
+sudo iptables -t nat -S               # 精确规则参数：用于编辑、精确删除与导出
+```
+
+- 规则列表的列按 `-L -vn --line` 的表格适配：**链 / 序号、包 / 字节（pkts / bytes）、动作（target）、协议（prot）、入 / 出（in / out）、源 / 端口、目的 / 端口、转换至、备注 / 参数**。
+- 鼠标悬停在「包 / 字节」列上会显示该行 `-L -v` 的完整信息：`pkts`、`bytes`、`prot`、`opt`、`in`、`out`、`source → destination` 以及 `options`（例如 `tcp dpt:51001 to:172.29.10.246:2307`）。
+- 成对规则行同时显示 DNAT 与 SNAT 两条规则的计数和接口。
+- `-S` 输出用来获得精确规则参数，保证编辑、成对识别、精确删除和导出在遇到引号、`-m` 扩展匹配时仍然准确。
+
+## 导出配置命令
+
+- 工具栏的 **「导出配置命令」** 把当前读取到的表导出为可直接输入的 `sudo iptables` 命令：先输出各链策略（`-P`）与自定义链（`-N`），再按原顺序输出每条规则（`-A 链 完整参数`）。
+- 导出页可 **复制全部** 或 **保存为文件…**（`fluxgate-<表>-<主机>.txt`）。
+- 导出的命令**不会自动执行**：只追加（不包含清空/删除命令），按顺序逐行运行即可重建该表的链与规则；参数中的引号与 `$()` 会重新加引号，按字面量传递。
+- 列表被标记为「需刷新」（读取后应用过变更）或尚未读取时，导出按钮不可用。
 
 ## Shell 窗口右键：复制 / 粘贴
 
@@ -84,21 +106,15 @@ sudo iptables -t nat -A POSTROUTING -s 103.236.56.202 -d 172.29.10.246 -p tcp -m
 
 ## iptables 持久化保存
 
-- 不再自动识别系统：请在左侧「持久化 · 全部 IPv4 表」选择目标系统格式：
+- 不再自动识别系统：请在左侧「持久化保存（全部 IPv4 表）」选择目标系统，界面会显示对应的保存命令：
 
-  | 系统 | 保存命令写入的路径 |
+  | 系统 | 保存命令 |
   | --- | --- |
-  | Debian / Ubuntu | `/etc/iptables/rules.v4` |
-  | CentOS / RHEL / Rocky / AlmaLinux / Oracle Linux | `/etc/sysconfig/iptables` |
+  | Debian 11+ | `sudo netfilter-persistent save` |
+  | RHEL 7+ | `sudo service iptables save` |
 
-- 选择「持久化保存到服务器」并确认后，会在交互 Shell 中直接输入：
-
-  ```bash
-  sudo iptables-save | sudo tee /etc/iptables/rules.v4 > /dev/null
-  ```
-
-  或对应的 `/etc/sysconfig/iptables`。第一个 `sudo` 若要求密码，在终端输入即可；第二个 `sudo` 复用缓存的凭据。只覆盖持久化文件，不会清空运行中的规则。
-- 目标目录必须已存在（Debian / Ubuntu 通常由 `iptables-persistent` 创建 `/etc/iptables`；RHEL 系由 `iptables-services` 提供 `/etc/sysconfig/iptables`）。如未安装对应服务，请自行启用，否则重启后不会自动加载。
+- 选择「持久化保存到服务器」并确认后，会在交互 Shell 中直接输入上面的命令（如 sudo 要求密码，在终端输入即可）。
+- 需要目标主机已安装对应服务并启用：Debian / Ubuntu 由 `netfilter-persistent`（`iptables-persistent`）保存到 `/etc/iptables/rules.v4`；RHEL 7+ 由 `iptables-services` 的 `iptables` 服务保存到 `/etc/sysconfig/iptables`。未安装时命令会报错，请自行安装并启用。
 
 ## 内置交互式 Shell
 
@@ -118,16 +134,16 @@ sudo iptables -t nat -A POSTROUTING -s 103.236.56.202 -d 172.29.10.246 -p tcp -m
 1. 在系统终端确认目标主机（或堡垒机）指纹，并确认目标 Linux 主机已安装 `iptables`、`iptables-save`，且账号可通过 `sudo` 执行（需要时能在终端输入 sudo 密码）。
 2. 打开 FluxGate，在左侧填写连接信息（或打开已保存会话），选择认证方式与规则表（默认 `nat`）。
 3. 点击 **「连接 SSH」**，在交互 Shell 中完成登录（密码 / OTP / 私钥口令 / 堡垒机菜单），直到出现目标 Linux 主机的 Shell 提示符。
-4. 点击「读取规则」，确认后将直接在 Shell 中输入 `sudo iptables -t nat -S`（如 sudo 要求密码请在终端输入）；完成后自动回到规则列表。
-5. 使用搜索、目标 / 链 / 协议筛选快速定位；成对规则会合并显示。
+4. 点击「读取规则」，确认后将直接在 Shell 中输入 `sudo iptables -t nat -L -vn --line` 与 `sudo iptables -t nat -S`（如 sudo 要求密码请在终端输入）；完成后自动回到规则列表，表格显示计数、行号与接口。
+5. 使用搜索、目标 / 链 / 协议筛选快速定位；成对规则会合并显示。可点击「导出配置命令」把当前表导出为 `sudo iptables` 命令（复制或保存为文件）。
 6. 点击「+ 成对规则」创建 DNAT + SNAT 规则对，或使用编辑 / 删除（成对行会同时修改或删除两条）；也可以对单条规则操作。所有变更只进入待应用队列，不会立即执行。
 7. 点击「预览并应用」（或 `Ctrl+Enter`），核对将直接输入的 `sudo iptables` 命令，点击确认；窗口切到交互 Shell 逐行输入执行。
 8. 列表标记为「需刷新」时点击「刷新规则」并确认，核对运行中的规则。
-9. 需要重启后仍保留时，选择系统格式后点击「持久化保存到服务器」并确认。
+9. 需要重启后仍保留时，选择系统（Debian 11+ → `sudo netfilter-persistent save`，RHEL 7+ → `sudo service iptables save`）后点击「持久化保存到服务器」并确认。
 
 ## 安全模型
 
-- 唯一的 SSH 通道是用户可见的交互 Shell 窗口；规则命令不会另起 SSH 进程，也不会绕过该窗口。命令就是直接输入的 `sudo iptables ...` / `sudo iptables-save ...`，没有隐藏包装脚本。
+- 唯一的 SSH 通道是用户可见的交互 Shell 窗口；规则命令不会另起 SSH 进程，也不会绕过该窗口。命令就是直接输入的 `sudo iptables ...`，持久化保存为 `sudo netfilter-persistent save` / `sudo service iptables save`，没有隐藏包装脚本。
 - 不保存 sudo 密码；sudo 密码、OTP、私钥口令只在终端中输入。
 - 规则参数逐个加 shell 引号后再输入；命令中若包含换行或控制字符会被拒绝，避免在终端中注入多条命令。
 - 连接字段白名单校验，拒绝以 `-` 开头的参数注入；主机指纹严格校验。
@@ -136,11 +152,11 @@ sudo iptables -t nat -A POSTROUTING -s 103.236.56.202 -d 172.29.10.246 -p tcp -m
 
 ## 远端要求与限制
 
-- 远端：Linux + IPv4 `iptables`（`iptables-nft` 或 `iptables-legacy`）+ `iptables-save` + 可使用 `sudo`（可免密，也可在终端输入密码）+ `tee`（持久化保存用）；目标 shell 需为常见的 POSIX/Bash 类提示符（程序通过当前提示符判断命令完成）。
+- 远端：Linux + IPv4 `iptables`（`iptables-nft` 或 `iptables-legacy`）+ 可使用 `sudo`（可免密，也可在终端输入密码）；持久化保存需要 `netfilter-persistent`（Debian 11+）或 `iptables-services`（RHEL 7+）；目标 shell 需为常见的 POSIX/Bash 类提示符（程序通过当前提示符判断命令完成）。
 - 本地：Windows 10 1809 及以上 / Windows 11，x64；系统 OpenSSH 客户端；支持 OpenGL 的显卡驱动。
 - 仅管理 IPv4；不提供 `ip6tables`、`nft` 原生语法或清空/回滚整个表的功能。
 - 成对识别只针对基础表单可表达的简单 DNAT/SNAT 对；含扩展匹配的规则按单条管理。
-- 不负责创建 `/etc/iptables` 目录或启用 `netfilter-persistent` / `iptables-services`。
+- 不负责安装或启用 `netfilter-persistent` / `iptables-services`。
 - 发布包未做代码签名，首次运行可能出现 SmartScreen 提示。
 
 ## 下载
@@ -161,18 +177,18 @@ sudo iptables -t nat -A POSTROUTING -s 103.236.56.202 -d 172.29.10.246 -p tcp -m
 ```powershell
 # 先更新 Cargo.toml / installer/fluxgate.iss 中的版本号并提交
 git push origin main
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 ## 代码结构
 
 | 文件 | 作用 |
 | --- | --- |
-| `src/main.rs` | 应用状态、规则列表/成对与单条编辑器/确认页/终端页、交互 Shell 内命令调度 |
+| `src/main.rs` | 应用状态、规则列表（含计数与接口）/成对与单条编辑器/确认页/导出页/终端页、交互 Shell 内命令调度 |
 | `src/pairs.rs` | DNAT+SNAT 成对识别、成对表单模型与两条规则的生成校验 |
 | `src/batch.rs` | 待应用队列（单条与成对原子入队/修改/删除）、`-R/-D/-A` 命令生成、`sudo` 直接命令行 |
-| `src/rules.rs` | `sudo iptables -t <表> -S` 读取命令、输出解析、单条规则表单生成与校验、持久化命令 |
+| `src/rules.rs` | `-L -vn --line` 表格解析与 `-S` 规则解析、导出配置命令、单条规则表单生成与校验、持久化命令 |
 | `src/remote.rs` | 连接校验、交互终端 SSH 参数、直接命令请求与校验 |
 | `src/shell.rs` | ConPTY 伪终端、VT100 解析与渲染、逐行输入 sudo 命令并检测提示符/失败、右键复制粘贴 |
 | `src/sessions.rs` | 会话保存/更新/删除（原子 JSON） |
