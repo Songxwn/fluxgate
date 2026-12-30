@@ -131,7 +131,7 @@ sudo iptables -t nat -A POSTROUTING -s 103.236.56.202 -d 172.29.10.246 -p tcp -m
 
 ## 使用步骤
 
-1. 在系统终端确认目标主机（或堡垒机）指纹，并确认目标 Linux 主机已安装 `iptables`、`iptables-save`，且账号可通过 `sudo` 执行（需要时能在终端输入 sudo 密码）。
+1. 在系统终端确认目标主机（或堡垒机）指纹，并确认目标 Linux 主机已安装 `iptables`，且账号可通过 `sudo` 执行（需要时能在终端输入 sudo 密码）。
 2. 打开 FluxGate，在左侧填写连接信息（或打开已保存会话），选择认证方式与规则表（默认 `nat`）。
 3. 点击 **「连接 SSH」**，在交互 Shell 中完成登录（密码 / OTP / 私钥口令 / 堡垒机菜单），直到出现目标 Linux 主机的 Shell 提示符。
 4. 点击「读取规则」，确认后将直接在 Shell 中输入 `sudo iptables -t nat -L -vn --line` 与 `sudo iptables -t nat -S`（如 sudo 要求密码请在终端输入）；完成后自动回到规则列表，表格显示计数、行号与接口。
